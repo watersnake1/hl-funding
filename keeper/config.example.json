@@ -1,0 +1,8 @@
+{
+  "mainnet": {
+    "risk": { "dailyDrawdown": 0.08, "intradayDrawdown": 0.05, "totalDrawdown": 0.2, "maxGrossLeverage": 1 },
+    "strategy": { "minApy": 0.09 },
+    "execution": { "repriceMs": 1800000 }
+  },
+  "testnet": {}
+}
