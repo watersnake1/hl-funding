@@ -91,7 +91,7 @@ test('entry starts post-only at the touch, on both legs at once, and finishes wh
   assert.deepEqual([r.size('A'), r.size('B')], [5, -50])
 })
 
-test('reprices after 30 minutes, crossing within the cap, for the unfilled part only', async () => {
+test('once the other leg has filled, crosses after one 30-minute wait, within the cap and for the unfilled part only', async () => {
   const r = new Rig({ A: 5, B: -50 })
   await r.tick()
   r.market.move('A', 99.9, 100, 2)
@@ -107,6 +107,20 @@ test('reprices after 30 minutes, crossing within the cap, for the unfilled part 
   assert.ok(second.px >= 101.1 && second.px <= 101.1 * 1.002)
   assert.equal(r.size('A'), 5)
   assert.ok(r.events.some((e) => e.kind === 'cancel' && /30 min/.test(e.reason)))
+})
+
+test('while both legs wait, three prices are posted as maker, then the spread is crossed', async () => {
+  const r = new Rig({ A: 5, B: -50 })
+  await r.tick()
+  for (let i = 1; i <= 3; i++) {
+    r.market.move('A', 100 + i, 100.1 + i)
+    r.market.move('B', 10 - i / 2, 10.01 - i / 2)
+    await r.ticks(30)
+  }
+  assert.equal(r.outcome, 'done')
+  assert.deepEqual(r.sentFor('A').map((o) => o.tif), ['Alo', 'Alo', 'Alo', 'Gtc'])
+  assert.deepEqual(r.sentFor('A').slice(0, 3).map((o) => o.px), [100, 101, 102], 'each at the best bid of its time')
+  assert.ok(r.now - START <= 92 * MIN)
 })
 
 test('a timeout whose order did arrive is found by client id, not sent again', async () => {
@@ -177,8 +191,8 @@ test('one leg fills and the other never does: ends flat, not with a naked leg', 
   assert.equal(await r.ticks(200), 'abandoned')
   assert.deepEqual([r.size('A'), r.size('B'), r.book.orders.length], [0, 0, 0])
   assert.deepEqual(r.plan.targets, { A: 0, B: 0 })
-  assert.equal(r.sentFor('B').length, EXECUTION_DEFAULTS.maxEntryAttempts)
-  assert.ok(r.now - START < 125 * MIN)
+  assert.deepEqual(r.sentFor('B').map((o) => o.tif), ['Alo', 'Gtc', 'Gtc'])
+  assert.ok(r.now - START < 95 * MIN)
 })
 
 test('one leg fills partly: the other is cut back to match', async () => {

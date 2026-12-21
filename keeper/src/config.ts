@@ -22,6 +22,7 @@ function validateExecution(e: ExecutionConfig) {
   const bad: string[] = []
   if (!(e.repriceMs >= 60_000)) bad.push('repriceMs must be at least 60000 (a minute)')
   if (!(e.riskRepriceMs >= 30_000 && e.riskRepriceMs <= e.repriceMs)) bad.push('riskRepriceMs must be from 30000 to repriceMs')
+  if (!(Number.isInteger(e.passiveAttempts) && e.passiveAttempts >= 0 && e.passiveAttempts <= e.maxEntryAttempts)) bad.push('passiveAttempts must be a whole number from 0 to maxEntryAttempts')
   if (!(Number.isInteger(e.maxEntryAttempts) && e.maxEntryAttempts >= 1 && e.maxEntryAttempts <= 48)) bad.push('maxEntryAttempts must be a whole number from 1 to 48')
   if (!(e.crossSlippage >= 0 && e.crossSlippage <= 0.05)) bad.push('crossSlippage must be from 0 to 0.05')
   if (!(e.riskSlippage >= e.crossSlippage && e.riskSlippage <= 0.1)) bad.push('riskSlippage must be from crossSlippage to 0.1')
@@ -47,12 +48,13 @@ export function loadConfig(network: Network, path = CONFIG_FILE): KeeperConfig {
     strategy: merge(`${network}.strategy`, strategyDefaults(network), over.strategy),
     risk: merge(`${network}.risk`, riskDefaults(network), over.risk),
     execution: merge(`${network}.execution`, EXECUTION_DEFAULTS, over.execution),
-    ...merge(`${network}.schedule`, { cycleMinute: 5, tickMs: 60_000 }, over.schedule),
+    ...merge(`${network}.schedule`, { cycleHours: 1, cycleMinute: 2, tickMs: 60_000 }, over.schedule),
   }
   validateRiskConfig(config.risk)
   validateStrategyConfig(config.strategy)
   validateExecution(config.execution)
-  if (!(config.cycleMinute >= 1 && config.cycleMinute < 1440)) throw new Error('schedule.cycleMinute must be from 1 to 1439')
+  if (!(Number.isInteger(config.cycleHours) && config.cycleHours >= 1 && 24 % config.cycleHours === 0)) throw new Error('schedule.cycleHours must divide 24: 1, 2, 3, 4, 6, 8, 12 or 24')
+  if (!(config.cycleMinute >= 1 && config.cycleMinute <= 55)) throw new Error('schedule.cycleMinute must be from 1 to 55')
   if (!(config.tickMs >= 15_000 && config.tickMs <= 300_000)) throw new Error('schedule.tickMs must be from 15000 to 300000')
   return config
 }

@@ -5,7 +5,9 @@ import type { AccountState, AssetSnapshot, AuditEvent, Exchange, ExecutionConfig
 export const EXECUTION_DEFAULTS: ExecutionConfig = {
   repriceMs: 30 * 60_000,
   riskRepriceMs: 2 * 60_000,
-  maxEntryAttempts: 4,
+  // Maker fills cost a third of taker ones and no spread. Three tries is an hour and a half.
+  passiveAttempts: 3,
+  maxEntryAttempts: 5,
   // 20 bps clears the visible top of the book in any coin liquid enough to pass the entry filters, and
   // stays small next to the weeks of funding a pair is held for.
   crossSlippage: 0.002,
@@ -17,6 +19,8 @@ export const EXECUTION_DEFAULTS: ExecutionConfig = {
 
 /** Refusals in a row before an entry is given up (about three minutes with one-minute ticks). */
 const MAX_REJECTS = 3
+/** Prices an entry leg gets once the other leg has filled: an hour and a half unhedged at most. */
+const ALONE_ATTEMPTS = 3
 /** An order whose request failed can no longer reach the book after this. */
 const LOST_MS = 2 * ORDER_EXPIRY_MS
 /** Ticks to wait for the position and the fills to agree before trusting the position alone. */
@@ -308,7 +312,7 @@ class Run {
       return 'again'
     }
 
-    const hopeless = [...needs].filter(([c, n]) => !n.reduceOnly && !p.working[c] && (this.leg(c).prices >= this.cfg.maxEntryAttempts || this.leg(c).rejects >= MAX_REJECTS)).map(([c]) => c)
+    const hopeless = [...needs].filter(([c, n]) => !n.reduceOnly && !p.working[c] && (this.leg(c).prices >= (this.alone(c, needs) ? Math.min(ALONE_ATTEMPTS, this.cfg.maxEntryAttempts) : this.cfg.maxEntryAttempts) || this.leg(c).rejects >= MAX_REJECTS)).map(([c]) => c)
     if (hopeless.length) {
       this.event('plan', `entry given up: could not fill ${hopeless.join(', ')}`, { coins: hopeless, targets: p.targets })
       p.phase = 'unwind'
@@ -318,7 +322,7 @@ class Run {
     }
 
     const ready = [...needs].filter(([c]) => !p.working[c] && this.leg(c).retryAt <= this.now)
-    return ready.length ? this.send(ready, acct) : 'wait'
+    return ready.length ? this.send(ready, acct, needs) : 'wait'
   }
 
   /** Cut the entered legs back to equal notional, or to nothing if the match is too small to be a position. */
@@ -342,7 +346,13 @@ class Run {
     this.save()
   }
 
-  private async send(ready: [string, { side: Side; size: number; reduceOnly: boolean }][], acct: AccountState): Promise<'again' | 'wait'> {
+  /** The other leg is finished, so this one leaves the pair unhedged until it fills. */
+  private alone(coin: string, needs: Map<string, unknown>): boolean {
+    const coins = Object.keys(this.p.targets)
+    return coins.length > 1 && coins.every((c) => c === coin || (!needs.has(c) && !this.p.working[c]))
+  }
+
+  private async send(ready: [string, { side: Side; size: number; reduceOnly: boolean }][], acct: AccountState, needs: Map<string, unknown>): Promise<'again' | 'wait'> {
     const { p } = this
     const orders: LimitOrder[] = []
     let progressed = false
@@ -354,7 +364,7 @@ class Run {
         continue
       }
       const book = await this.ex.book(coin)
-      const crossing = this.urgent || leg.prices > 0
+      const crossing = this.urgent || leg.prices >= (this.alone(coin, needs) ? Math.min(1, this.cfg.passiveAttempts) : this.cfg.passiveAttempts)
       const slip = this.urgent ? this.cfg.riskSlippage : this.cfg.crossSlippage
       // Passive: join our own side of the touch. Crossing: up to `slip` past the other side.
       const touch = (n.side === 'buy') === crossing ? book.asks[0]?.px : book.bids[0]?.px

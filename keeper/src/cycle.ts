@@ -1,45 +1,43 @@
 /**
- * The keeper's control loop, one tick at a time. Each tick, in this order:
+ * The keeper's control loop, one tick a minute. Each tick, in this order:
  *   1. read the account, book deposits/withdrawals, fills and funding, and mark performance;
- *   2. check risk. A breach replaces whatever is being worked with an exit;
- *   3. otherwise work the open limit orders;
- *   4. with nothing being worked, run the daily cycle if today's has not run.
+ *   2. check risk. A breach replaces whatever a pair is doing with an exit;
+ *   3. work every pair's open limit orders;
+ *   4. once an hour, just after the funding payment, refresh the ranking and decide what to hold.
  * State is saved before orders go out, and positions always come from the exchange, so a restart resumes.
  */
 import type { AuditLog } from './audit.ts'
 import { cancelPlan, createPlan, tickPlan } from './exec/executor.ts'
 import { roundSize } from './exchange/hyperliquid.ts'
-import { applyFlows, applyVerdict, assessRisk, canOpen, initRiskState, markToMarket, recordEntry, startNewCycle, suspectReading, usableEquity } from './risk/engine.ts'
-import { decideDaily, entryBookCheck, MIN_LEG_USD, openProblem, pickReplacement, sizePair } from './risk/portfolio.ts'
+import { applyFlows, applyVerdict, assessRisk, initRiskState, markPairs, markToMarket, startNewCycle, suspectReading, usableEquity } from './risk/engine.ts'
+import { CachedHistory } from './risk/history.ts'
+import { decide, entryBookCheck } from './risk/portfolio.ts'
 import { refreshRanking } from './risk/signals.ts'
-import { dayKey, DAY } from './types.ts'
-import type {
-  AccountState, AssetSnapshot, AuditEvent, Exchange, ExecutionPlan, HeldPair, KeeperConfig,
-  PairCandidate, PortfolioDecision, Ranking, RiskState, RiskVerdict, Transfer,
-} from './types.ts'
+import { dayKey, HOUR } from './types.ts'
+import type { AccountState, AssetSnapshot, AuditEvent, CycleDecision, Exchange, ExecutionPlan, HeldPair, KeeperConfig, PairCandidate, PairTarget, Ranking, RiskState, RiskVerdict, Transfer } from './types.ts'
 
-type DailyRanking = Ranking & { held: PairCandidate | null }
+type FreshRanking = Awaited<ReturnType<typeof refreshRanking>>
+type Urgency = ExecutionPlan['urgency']
 
-/** What to do once nothing is being worked. */
-type Next =
-  | { kind: 'open'; candidate: PairCandidate; reason: string; tries: number }
-  /** After an intraday stop: the best pair without these coins. */
-  | { kind: 'replace'; exclude: string[]; tries: number }
+/** One pair and whatever is being done to it. */
+export interface Slot {
+  pair: HeldPair
+  plan: ExecutionPlan | null
+  purpose: 'open' | 'close' | 'resize' | null
+  /** A close that has been decided. The plan in progress is cancelled first. */
+  exit: { urgency: Urgency; reason: string } | null
+}
 
 interface Mark { equity: number; unrealized: number; index: number }
 
 export interface KeeperState {
-  version: 1
+  version: 2
   risk: RiskState | null
-  held: HeldPair | null
-  plan: ExecutionPlan | null
-  purpose: 'open' | 'close' | 'resize' | null
-  /** A close that has been decided. The plan in progress is cancelled first. */
-  exit: { urgency: 'normal' | 'risk'; reason: string } | null
-  next: Next | null
-  ranking: Ranking | null
-  /** UTC day whose daily cycle has completed. */
-  cycleDay: string | null
+  slots: Slot[]
+  /** Coins closed by a risk limit, and until when they may not be traded. */
+  barred: { coin: string; until: number }[]
+  /** The last cycle that completed, as a count of cycle lengths since 1970. */
+  cycle: number | null
   day: { key: string; open: Mark } | null
   /** The last accepted reading. */
   mark: Mark
@@ -49,8 +47,9 @@ export interface KeeperState {
   startedAt: number
 }
 
+export const STATE_VERSION = 2
 export const emptyState = (now: number): KeeperState => ({
-  version: 1, risk: null, held: null, plan: null, purpose: null, exit: null, next: null, ranking: null, cycleDay: null, day: null, mark: { equity: 0, unrealized: 0, index: 1 }, cursor: now, startedAt: now,
+  version: STATE_VERSION, risk: null, slots: [], barred: [], cycle: null, day: null, mark: { equity: 0, unrealized: 0, index: 1 }, cursor: now, startedAt: now,
 })
 
 export interface KeeperDeps {
@@ -69,41 +68,52 @@ const OVERLAP = 15 * 60_000
 /** Ticks an unexplained jump in equity must persist before it is believed. */
 const SUSPECT_TICKS = 3
 const REFRESH_RETRY = 10 * 60_000
-const MAX_RESULT_AGE = 3 * 3_600_000
 const EQUITY_EVERY = 5 * 60_000
-/** Pairs whose order books are looked at before giving up for the day. */
+/** Decisions redone without a pair whose order book turned out too thin, before the cycle is let go. */
 const BOOK_TRIES = 8
-const OPEN_TRIES = 5
+/** Pairs kept in the saved ranking. */
+const RANKING_ROWS = 50
 
 const usd = (x: number) => `$${x.toFixed(2)}`
 const pct = (x: number) => `${(x * 100).toFixed(2)}%`
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
+const label = (p: { long: string; short: string }) => `long ${p.long} / short ${p.short}`
 
 export class Keeper {
   readonly s: KeeperState
   private readonly now: () => number
+  private readonly history: CachedHistory
   private previous: AccountState | null = null
   private suspect = 0
-  private refresh: { promise: Promise<void>; heldId?: string; result?: DailyRanking; error?: string } | null = null
+  private refresh: { promise: Promise<void>; cycle: number; result?: FreshRanking; error?: string } | null = null
   private refreshAfter = 0
   private lastEquityRow = 0
   private lastBreaches = ''
+  private closing = false
 
   constructor(private readonly d: KeeperDeps) {
     this.s = d.state
     this.now = d.now ?? Date.now
+    this.history = new CachedHistory(d.ex)
   }
 
-  private log(kind: AuditEvent['kind'], reason: string, data?: Record<string, unknown>) {
-    const { held, plan } = this.s
-    this.d.audit.log({ at: this.now(), kind, reason, ...(held && { pairId: held.id }), ...(plan && { planId: plan.id }), ...(data && { data }) })
+  private log(kind: AuditEvent['kind'], reason: string, data?: Record<string, unknown>, slot?: Slot) {
+    this.d.audit.log({ at: this.now(), kind, reason, ...(slot && { pairId: slot.pair.id }), ...(slot?.plan && { planId: slot.plan.id }), ...(data && { data }) })
   }
 
   private save = () => this.d.save(this.s)
 
-  /** True while something should be looked at again soon rather than on the next regular tick. */
+  private cycleOf(now: number) {
+    return Math.floor(now / (this.d.config.cycleHours * HOUR))
+  }
+
   get refreshing() {
     return this.refresh !== null
+  }
+
+  /** Whether the current cycle has been decided. */
+  get upToDate() {
+    return this.s.cycle === this.cycleOf(this.now()) && !this.refresh
   }
 
   async tick(): Promise<void> {
@@ -146,51 +156,61 @@ export class Keeper {
       this.log('error', `equity reads ${usd(account.equity)}: risk limits cannot be checked and nothing will be traded`)
       return
     }
-
     this.d.audit.recordTransfers(moved)
     this.d.audit.recordFills(fills, this.pairOf)
     this.d.audit.recordFunding(funding, this.pairOf)
     this.rollDay(now)
-    s.risk = markToMarket(applyFlows(s.risk, moved, account.equity - flowsUsd), account.equity, now)
+    const before = s.risk
+    s.risk = markToMarket(applyFlows(before, moved, account.equity - flowsUsd), account.equity, now)
+    const marked = markPairs(s.slots.map((x) => x.pair), account, before, s.risk)
+    s.slots.forEach((slot, i) => { slot.pair = marked[i]! })
     s.mark = { equity: account.equity, unrealized: unrealized(account), index: s.risk.index }
     s.cursor = now
     // Saved at once: replaying these transfers after a crash would count them as units twice or not at all.
     this.save()
 
     // ── risk ──
-    const verdict = assessRisk({ state: s.risk, account, held: s.held, snapshots, risk: config.risk, planActive: s.plan !== null || s.exit !== null })
+    const verdict = assessRisk({ state: s.risk, account, held: s.slots.map((x) => x.pair), snapshots, risk: config.risk, working: new Set(s.slots.filter((x) => x.plan || x.exit).map((x) => x.pair.id)) })
     this.act(verdict, now)
-    if (now - this.lastEquityRow >= EQUITY_EVERY || verdict.action !== 'none') {
+    if (now - this.lastEquityRow >= EQUITY_EVERY || verdict.action !== 'none' || verdict.close.length) {
       this.d.audit.recordEquity({ at: now, metrics: verdict.metrics, positions: account.positions })
       this.lastEquityRow = now
     }
     this.save()
 
     // ── orders ──
-    if (await this.work(now)) return
+    for (const slot of [...s.slots]) await this.work(slot, now)
 
     // ── decisions ──
-    if (s.next && !this.d.planOnly) await this.openNext(now)
-    else await this.daily(now, account, snapshots)
+    if (!this.closing) await this.cycle(now, snapshots)
     this.save()
   }
 
-  /** Cancel resting orders so nothing fills while the keeper is not watching. The plan resumes on restart. */
+  /** Cancel resting orders so nothing fills while the keeper is not watching. Plans resume on restart. */
   async stop(): Promise<void> {
-    if (this.s.plan && !this.d.planOnly) {
-      const r = await cancelPlan(this.hooks(this.s.plan, this.now(), 'keeper stopping'))
-      this.s.plan = r.plan
-      if (!r.clear) this.log('warn', 'stopped before the exchange confirmed that every order is cancelled: check open orders')
+    for (const slot of this.s.slots) {
+      if (!slot.plan || this.d.planOnly) continue
+      const r = await cancelPlan(this.hooks(slot, slot.plan, this.now(), 'keeper stopping'))
+      slot.plan = r.plan
+      if (!r.clear) this.log('warn', `stopped before the exchange confirmed that every order of ${label(slot.pair)} is cancelled: check open orders`, undefined, slot)
     }
-    this.log('stop', this.s.held ? `stopped while holding long ${this.s.held.long} / short ${this.s.held.short}: positions stay open and are NOT watched until the keeper runs again` : 'stopped with no pair held')
+    const { slots } = this.s
+    this.log('stop', slots.length ? `stopped while holding ${slots.map((x) => label(x.pair)).join(', ')}: positions stay open and are NOT watched until the keeper runs again` : 'stopped with nothing held')
     this.save()
   }
 
-  /** Ask for an orderly close. `run` keeps working it. */
-  requestExit(reason: string, urgency: 'normal' | 'risk' = 'normal') {
-    this.s.next = null
-    if (this.s.held) this.s.exit = { urgency, reason }
+  /** Ask for an orderly close of everything, and open nothing more. Ticks keep working it. */
+  closeAll(reason: string, urgency: Urgency = 'normal') {
+    this.closing = true
+    for (const slot of this.s.slots) this.leave(slot, reason, urgency)
     this.save()
+  }
+
+  /** A close already under way keeps its orders and its 30-minute clock, unless this one is more urgent. */
+  private leave(slot: Slot, reason: string, urgency: Urgency) {
+    const now = slot.exit?.urgency ?? (slot.purpose === 'close' ? slot.plan?.urgency : undefined)
+    if (now === urgency || now === 'risk') return
+    slot.exit = { urgency, reason }
   }
 
   private rollDay(now: number) {
@@ -206,154 +226,193 @@ export class Keeper {
 
   private act(verdict: RiskVerdict, now: number) {
     const { s } = this
-    const key = verdict.breaches.map((b) => b.rule).join()
-    if (verdict.breaches.length && (key !== this.lastBreaches || verdict.action !== 'none'))
-      this.log(verdict.action === 'none' ? 'warn' : 'risk', `${verdict.action === 'none' ? 'noted' : verdict.action}: ${verdict.breaches.map((b) => b.detail).join(' ')}`, { action: verdict.action, breaches: verdict.breaches, metrics: verdict.metrics })
+    const { strategy } = this.d.config
+    const acting = verdict.action !== 'none' || verdict.close.length > 0
+    // Repeated every tick while an exit is being worked: log it once.
+    const key = [verdict.action, ...verdict.close.map((c) => `${c.id}:${c.reason}`), ...verdict.breaches.map((b) => b.rule)].join()
+    if (verdict.breaches.length && key !== this.lastBreaches)
+      this.log(acting ? 'risk' : 'warn', `${verdict.action !== 'none' ? verdict.action : acting ? 'close a pair' : 'noted'}: ${verdict.breaches.map((b) => b.detail).join(' ')}`, { action: verdict.action, close: verdict.close, breaches: verdict.breaches, metrics: verdict.metrics })
     this.lastBreaches = key
 
-    const leaving = s.exit?.urgency === 'risk' || (s.purpose === 'close' && s.plan?.urgency === 'risk')
-    if (verdict.action === 'none') {
-      // A stop decided earlier must be carried through even if prices have recovered since.
-      if (s.held && s.risk!.mode !== 'active' && !leaving) s.exit = { urgency: 'risk', reason: s.risk!.modeReason ?? s.risk!.mode }
-      return
-    }
-    if (verdict.action === 'rebalance' && leaving) return
     const before = s.risk!.mode
     s.risk = applyVerdict(s.risk!, verdict, now)
     if (s.risk.mode !== before) this.log('mode', `${before} -> ${s.risk.mode}`, { reason: s.risk.modeReason })
-    s.next = verdict.action === 'rebalance' && s.held ? { kind: 'replace', exclude: [s.held.long, s.held.short], tries: 0 } : null
-    if (s.held && !leaving) s.exit = { urgency: 'risk', reason: verdict.breaches.filter((b) => !b.rule.startsWith('warn_')).map((b) => b.rule).join(', ') }
+
+    // A stop decided earlier is carried through even if prices have recovered since.
+    const all = verdict.action !== 'none' || s.risk.mode !== 'active'
+    for (const slot of s.slots) {
+      const single = verdict.close.find((c) => c.id === slot.pair.id)
+      if (!all && !single) continue
+      const reason = single?.reason ?? (verdict.breaches.filter((b) => !b.rule.startsWith('warn_')).map((b) => b.rule).join(', ') || s.risk.modeReason || s.risk.mode)
+      if (slot.exit?.urgency !== 'risk' && slot.plan?.urgency !== 'risk')
+        for (const coin of [slot.pair.long, slot.pair.short]) s.barred.push({ coin, until: now + strategy.cooldownHours * HOUR })
+      this.leave(slot, reason, 'risk')
+    }
+    s.barred = s.barred.filter((b) => b.until > now)
+    // The fall was charged to the pair now leaving: measure the others from here too.
+    if (verdict.close.some((c) => c.reason === 'intraday_drawdown')) for (const { pair } of s.slots) pair.pnlAtDayHigh = pair.pnl
   }
 
-  private hooks(plan: ExecutionPlan, now: number, reason?: string) {
+  private hooks(slot: Slot, plan: ExecutionPlan, now: number, reason?: string) {
     return {
       ex: this.d.ex, plan, now, reason,
-      persist: (p: ExecutionPlan) => { this.s.plan = p; this.save() },
+      persist: (p: ExecutionPlan) => { slot.plan = p; this.save() },
       log: (e: AuditEvent) => this.d.audit.log(e),
     }
   }
 
-  /** Returns true while a plan or an exit still has work to do. */
-  private async work(now: number): Promise<boolean> {
+  /** Move one pair's orders along. Its slot is freed once it is flat. */
+  private async work(slot: Slot, now: number): Promise<void> {
     const { s } = this
-    if (s.exit) {
+    const { pair } = slot
+    if (slot.exit) {
       if (this.d.planOnly) {
-        this.log('decision', `would close long ${s.held?.long} / short ${s.held?.short}: ${s.exit.reason}`)
-        s.exit = null
-        return true
+        this.log('decision', `would close ${label(pair)}: ${slot.exit.reason}`, undefined, slot)
+        slot.exit = null
+        return
       }
-      if (s.plan) {
-        const r = await cancelPlan(this.hooks(s.plan, now, `making way for a close: ${s.exit.reason}`))
-        s.plan = r.plan
+      if (slot.plan) {
+        const r = await cancelPlan(this.hooks(slot, slot.plan, now, `making way for a close: ${slot.exit.reason}`))
+        slot.plan = r.plan
         this.save()
-        if (!r.clear) return true
+        if (!r.clear) return
       }
-      const held = s.held
-      s.plan = held && createPlan({ pairId: held.id, reason: s.exit.reason, urgency: s.exit.urgency, targets: { [held.long]: 0, [held.short]: 0 }, now })
-      s.purpose = held && 'close'
-      s.exit = null
-      if (s.plan) this.log('plan', `closing long ${held!.long} / short ${held!.short}: ${s.plan.reason}`, { urgency: s.plan.urgency })
+      slot.plan = createPlan({ pairId: pair.id, reason: slot.exit.reason, urgency: slot.exit.urgency, targets: { [pair.long]: 0, [pair.short]: 0 }, now })
+      slot.purpose = 'close'
+      slot.exit = null
+      this.log('plan', `closing ${label(pair)}: ${slot.plan.reason}`, { urgency: slot.plan.urgency }, slot)
       this.save()
     }
-    if (!s.plan) return false
+    if (!slot.plan || this.d.planOnly) return
 
-    const { plan, outcome } = await tickPlan({ ...this.hooks(s.plan, now), config: this.d.config.execution })
-    s.plan = plan
-    if (outcome === 'working') {
-      this.save()
-      return true
-    }
-    const held = s.held!
-    const flat = s.purpose === 'close' || outcome === 'abandoned'
+    const { plan, outcome } = await tickPlan({ ...this.hooks(slot, slot.plan, now), config: this.d.config.execution })
+    slot.plan = plan
+    this.save()
+    if (outcome === 'working') return
     // Book the last fills under this pair before letting go of it.
     this.d.audit.recordFills(await this.d.ex.fills(Math.max(s.startedAt, s.cursor - OVERLAP)), this.pairOf)
-    if (flat) {
-      const reason = s.purpose === 'close' ? plan.reason : `${s.purpose} given up: the orders did not fill`
-      this.d.audit.recordPairClose({ pair: held, closedAt: now, closeReason: reason })
-      s.held = null
+    if (slot.purpose === 'close' || outcome === 'abandoned') {
+      this.d.audit.recordPairClose({ pair, closedAt: now, closeReason: slot.purpose === 'close' ? plan.reason : `${slot.purpose} given up: the orders did not fill` })
+      s.slots.splice(s.slots.indexOf(slot), 1)
     } else {
-      held.sizes = { ...plan.targets }
-      this.log(s.purpose === 'open' ? 'pair_open' : 'plan', `${s.purpose === 'open' ? 'opened' : 'resized'} long ${held.long} / short ${held.short}${outcome === 'partial' ? ', smaller than planned because the orders did not all fill' : ''}`, { sizes: held.sizes })
+      pair.sizes = { ...plan.targets }
+      this.log(slot.purpose === 'open' ? 'pair_open' : 'plan', `${slot.purpose === 'open' ? 'opened' : 'resized'} ${label(pair)}${outcome === 'partial' ? ', smaller than planned because the orders did not all fill' : ''}`, { sizes: pair.sizes }, slot)
+      slot.plan = null
+      slot.purpose = null
     }
-    s.plan = null
-    s.purpose = null
-    // The books of the account changed under our own hand: compare the next reading with a fresh one.
+    // Positions changed under our own hand: compare the next reading with a fresh one.
     this.previous = null
     this.save()
-    return false
   }
 
-  /** Whose fill or payment this is when no order of ours says so. */
-  private pairOf = (x: { coin: string; at: number }) => {
-    const { held } = this.s
-    return held && (x.coin === held.long || x.coin === held.short) && x.at >= held.openedAt ? held.id : undefined
-  }
+  /** Whose fill or payment this is when no order of ours says so. No coin is ever in two pairs. */
+  private pairOf = (x: { coin: string; at: number }) =>
+    this.s.slots.find(({ pair }) => (x.coin === pair.long || x.coin === pair.short) && x.at >= pair.openedAt)?.pair.id
 
-  // ── opening ─────────────────────────────────────────────────────────────────
+  // ── the cycle ───────────────────────────────────────────────────────────────
 
-  private async openNext(now: number) {
+  private async cycle(now: number, snapshots: AssetSnapshot[]) {
     const { s } = this
     const { ex, config } = this.d
-    const next = s.next!
-    try {
-      const [snapshots, account] = [await ex.snapshots(), await ex.account()]
-      const common = { account, snapshots, riskState: s.risk!, strategy: config.strategy, risk: config.risk, now }
-      const foreign = account.positions.filter((p) => Math.abs(p.size * p.mark) >= 10)
-      if (foreign.length) return this.giveUp(`the account holds ${foreign.map((p) => p.coin).join(', ')}, which the keeper did not open: close it, or use a separate account`)
-      const allowed = canOpen(s.risk!, now)
-      if (!allowed.ok) return this.giveUp(allowed.reason)
-      const ranking = s.ranking
-      if (!ranking) return this.giveUp('there is no ranking to choose from')
+    const cycle = this.cycleOf(now)
+    if (s.cycle === cycle || now % HOUR < config.cycleMinute * 60_000 || now < this.refreshAfter) return
 
-      if (next.kind === 'open') {
-        const { candidate } = next
-        const size = sizePair({ candidate, equity: account.equity, riskState: s.risk!, snapshots, risk: config.risk })
-        const problem = openProblem({ candidate, ranking, snapshots, strategy: config.strategy, risk: config.risk })
-          ?? (size.legNotionalUsd < MIN_LEG_USD ? `size ${usd(size.legNotionalUsd)} a leg is too small` : null)
-          ?? (await this.bookProblem(candidate, size.legNotionalUsd))
-        if (!problem) return await this.open(candidate, size.legNotionalUsd, next.reason, snapshots, account, now)
-        this.log('decision', `long ${candidate.long} / short ${candidate.short} no longer qualifies: ${problem}`)
-        // Not simply excluded by coin: another pair may use one of these legs.
-        s.ranking = { ...ranking, pairs: ranking.pairs.filter((p) => p.long !== candidate.long || p.short !== candidate.short) }
+    if (!this.refresh) {
+      // Runs in the background, so risk checks go on while requests wait for the rate limit.
+      const job: NonNullable<Keeper['refresh']> = { promise: Promise.resolve(), cycle }
+      job.promise = refreshRanking({ market: this.history, strategy: config.strategy, risk: config.risk, now, held: s.slots.map((x) => x.pair) })
+        .then((r) => { job.result = r }, (e) => { job.error = message(e) })
+      this.refresh = job
+      return
+    }
+    const { result, error } = this.refresh
+    if (!result && !error) return
+    const stale = this.refresh.cycle !== cycle
+    this.refresh = null
+    if (error) {
+      this.log('error', `refresh failed, retrying in ${REFRESH_RETRY / 60_000} minutes: ${error}`)
+      this.refreshAfter = now + REFRESH_RETRY
+      return
+    }
+    // The first refresh can run past the hour. Another is quick, since only the newest payment is missing.
+    if (stale) return
+
+    const { held: heldNow, ...ranking } = result!
+    this.d.audit.saveRanking({ ...ranking, pairs: ranking.pairs.slice(0, RANKING_ROWS) })
+    const before = s.risk!.mode
+    s.risk = startNewCycle(s.risk!, now)
+    if (s.risk.mode !== before) this.log('mode', `${before} -> ${s.risk.mode}`, { reason: 'new UTC day' })
+
+    const account = await ex.account()
+    const idle = s.slots.filter((x) => !x.plan && !x.exit)
+    const foreign = account.positions.filter((p) => Math.abs(p.size * p.mark) >= 10 && !s.slots.some(({ pair }) => p.coin === pair.long || p.coin === pair.short))
+    const decision = await this.choose(ranking, (r) => decide({
+      ranking: r, held: idle.map((x) => x.pair), heldNow, busy: s.slots.filter((x) => !idle.includes(x)).map((x) => x.pair), barred: s.barred.map((b) => b.coin),
+      account, snapshots, riskState: s.risk!, strategy: config.strategy, risk: config.risk, execution: config.execution,
+    }))
+    if (foreign.length && decision.open.length) {
+      decision.open = []
+      decision.note = `The account holds ${foreign.map((p) => p.coin).join(', ')}, which the keeper did not open: close it, or use a separate account. Nothing is opened until then.`
+    }
+    s.cycle = cycle
+    this.log('decision', `${this.d.planOnly ? 'would decide: ' : ''}${decision.note} (${ranking.universe} coins ranked, ${ranking.pairs.length} pairs qualify)`, { ...decision, top: ranking.pairs.slice(0, 5), held: heldNow })
+    if (this.d.planOnly) {
+      for (const c of decision.close) this.log('decision', `would close ${c.id}: ${c.reason}`)
+      for (const o of decision.open) this.log('decision', `would open: ${o.reason}`, { sizes: this.legs(o.target, snapshots) })
+      return
+    }
+
+    for (const c of decision.close) this.leave(s.slots.find((x) => x.pair.id === c.id)!, c.reason, 'normal')
+    for (const r of decision.resize) {
+      const slot = s.slots.find((x) => x.pair.id === r.id)!
+      slot.plan = createPlan({ pairId: r.id, reason: r.reason, urgency: 'normal', targets: this.legs(r.target, snapshots), now })
+      slot.purpose = 'resize'
+      this.log('plan', `${label(slot.pair)}: ${r.reason}`, undefined, slot)
+    }
+    for (const o of decision.open) {
+      try {
+        await this.open(o.candidate, o.target, o.reason, snapshots, account, now)
+      } catch (e) {
+        this.log('error', `could not open ${label(o.target)}: ${message(e)}. Its slot is tried again next cycle.`)
       }
-      const exclude = next.kind === 'replace' ? next.exclude : []
-      const decision = await this.choose((r) => pickReplacement({ ...common, ranking: r, exclude }), s.ranking!)
-      if (decision.action !== 'enter') return this.giveUp(decision.reason)
-      this.log('decision', decision.reason, { ...decision })
-      await this.open(decision.candidate, decision.target.legNotionalUsd, decision.reason, snapshots, account, now)
-    } catch (e) {
-      if (++next.tries >= OPEN_TRIES) return this.giveUp(`opening failed ${next.tries} times: ${message(e)}`)
-      this.log('error', `could not open a pair, will retry: ${message(e)}`)
     }
+    this.save()
+    for (const slot of [...s.slots]) if (slot.exit || slot.plan) await this.work(slot, now)
   }
 
-  private giveUp(reason: string) {
-    this.s.next = null
-    this.log('decision', `staying in cash: ${reason}`)
-  }
-
-  /** Decide, then check the chosen pair's order books. If they are too thin, decide again without that pair. */
-  private async choose(decide: (r: Ranking) => PortfolioDecision, ranking: Ranking): Promise<PortfolioDecision> {
+  /** Decide, then check the order books of what would be opened. Any pair that is too thin is taken out and the cycle decided again. */
+  private async choose(ranking: Ranking, decideWith: (r: Ranking) => CycleDecision): Promise<CycleDecision> {
     let r = ranking
+    const fine = new Set<string>()
+    const key = (p: { long: string; short: string }) => `${p.long}/${p.short}`
     for (let i = 0; i < BOOK_TRIES; i++) {
-      const d = decide(r)
-      if (d.action !== 'enter' && d.action !== 'rotate') return d
-      const problem = await this.bookProblem(d.candidate, d.target.legNotionalUsd)
-      if (!problem) return d
-      this.log('decision', `passed over long ${d.target.long} / short ${d.target.short}: ${problem}`)
-      r = { ...r, pairs: r.pairs.filter((p) => p.long !== d.target.long || p.short !== d.target.short) }
+      const d = decideWith(r)
+      const thin = new Set<string>()
+      for (const { target } of d.open) {
+        if (fine.has(key(target))) continue
+        const problem = await this.bookProblem(target)
+        if (!problem) fine.add(key(target))
+        else {
+          thin.add(key(target))
+          this.log('decision', `passed over ${label(target)}: ${problem}`)
+        }
+      }
+      if (!thin.size) return d
+      r = { ...r, pairs: r.pairs.filter((p) => !thin.has(key(p))) }
     }
-    return decide({ ...r, pairs: [] })
+    // Out of tries: act only on what has been checked.
+    const d = decideWith(r)
+    return { ...d, open: d.open.filter((o) => fine.has(key(o.target))) }
   }
 
-  private async bookProblem(c: PairCandidate, legNotionalUsd: number): Promise<string | null> {
+  private async bookProblem(t: PairTarget): Promise<string | null> {
     const { ex, config } = this.d
-    const [long, short] = await Promise.all([ex.book(c.long), ex.book(c.short)])
-    const r = entryBookCheck({ books: { [c.long]: long, [c.short]: short }, legNotionalUsd, maxSpread: config.risk.maxBookSpread, maxSlippage: Math.max(config.risk.maxBookSpread, config.execution.riskSlippage) })
+    const [long, short] = await Promise.all([ex.book(t.long), ex.book(t.short)])
+    const r = entryBookCheck({ books: { [t.long]: long, [t.short]: short }, legNotionalUsd: t.legNotionalUsd, maxSpread: config.risk.maxBookSpread, maxSlippage: Math.max(config.risk.maxBookSpread, config.execution.riskSlippage) })
     return r.ok ? null : r.problems.join('; ')
   }
 
-  private legs(target: { long: string; short: string; legNotionalUsd: number }, snapshots: AssetSnapshot[]): Record<string, number> {
+  private legs(target: PairTarget, snapshots: AssetSnapshot[]): Record<string, number> {
     const size = (coin: string) => {
       const a = snapshots.find((x) => x.coin === coin)
       if (!a) throw new Error(`no market data for ${coin}`)
@@ -364,91 +423,21 @@ export class Keeper {
     return { [target.long]: size(target.long), [target.short]: -size(target.short) }
   }
 
-  private async open(c: PairCandidate, legNotionalUsd: number, reason: string, snapshots: AssetSnapshot[], account: AccountState, now: number) {
-    const { s } = this
+  private async open(c: PairCandidate, target: PairTarget, reason: string, snapshots: AssetSnapshot[], account: AccountState, now: number): Promise<Slot> {
     const { ex, config } = this.d
-    const sizes = this.legs({ long: c.long, short: c.short, legNotionalUsd }, snapshots)
+    const sizes = this.legs(target, snapshots)
     const asset = (coin: string) => snapshots.find((x) => x.coin === coin)!
     for (const coin of [c.long, c.short]) await ex.setLeverage(coin, Math.min(config.risk.exchangeLeverage, asset(coin).maxLeverage))
     const id = `${new Date(now).toISOString().slice(0, 16).replace(':', '')}-${c.long}-${c.short}`
-    s.held = { id, long: c.long, short: c.short, openedAt: now, sizes, entryOiUsd: { [c.long]: asset(c.long).oiUsd, [c.short]: asset(c.short).oiUsd }, equityAtOpen: account.equity, reason }
-    s.plan = createPlan({ pairId: id, reason, urgency: 'normal', targets: sizes, now })
-    s.purpose = 'open'
-    s.next = null
-    s.risk = recordEntry(s.risk!, now)
-    this.log('plan', `opening long ${c.long} / short ${c.short} at ${usd(legNotionalUsd)} a leg`, { sizes, candidate: c })
+    const pair: HeldPair = {
+      id, long: c.long, short: c.short, openedAt: now, sizes, pnl: 0, pnlAtDayHigh: 0,
+      entryOiUsd: { [c.long]: asset(c.long).oiUsd, [c.short]: asset(c.short).oiUsd }, equityAtOpen: account.equity, reason,
+    }
+    const slot: Slot = { pair, plan: createPlan({ pairId: id, reason, urgency: 'normal', targets: sizes, now }), purpose: 'open', exit: null }
+    this.s.slots.push(slot)
+    this.log('plan', `opening ${label(c)} at ${usd(target.legNotionalUsd)} a leg: ${pct(c.expectedApy)} expected APY`, { sizes, candidate: c, reason }, slot)
     this.save()
-    await this.work(now)
-  }
-
-  // ── the daily cycle ─────────────────────────────────────────────────────────
-
-  private async daily(now: number, account: AccountState, snapshots: AssetSnapshot[]) {
-    const { s } = this
-    const { ex, config } = this.d
-    const today = dayKey(now)
-    if (s.cycleDay === today || now % DAY < config.cycleMinute * 60_000 || now < this.refreshAfter) return
-
-    if (!this.refresh) {
-      // Runs in the background, so risk checks go on while hundreds of requests wait for the rate limit.
-      const job: NonNullable<Keeper['refresh']> = { promise: Promise.resolve(), heldId: s.held?.id }
-      job.promise = refreshRanking({ market: ex, strategy: config.strategy, risk: config.risk, now, held: s.held })
-        .then((r) => { job.result = r }, (e) => { job.error = message(e) })
-      this.refresh = job
-      return
-    }
-    const { result, error, heldId } = this.refresh
-    if (error) {
-      this.log('error', `daily refresh failed, retrying in ${REFRESH_RETRY / 60_000} minutes: ${error}`)
-      this.refresh = null
-      this.refreshAfter = now + REFRESH_RETRY
-      return
-    }
-    if (!result) return
-    this.refresh = null
-    // Started yesterday, left waiting behind a long order, or made before the held pair was opened: do it again.
-    if (dayKey(result.at) !== today || now - result.at > MAX_RESULT_AGE || (s.held && s.held.id !== heldId)) return
-
-    const { held: heldNow, ...ranking } = result
-    s.ranking = ranking
-    this.d.audit.saveRanking(ranking)
-    this.log('ranking', `${ranking.universe} coins ranked, ${ranking.pairs.length} pairs qualify`, { top: ranking.pairs.slice(0, 5), held: heldNow })
-    const before = s.risk!.mode
-    s.risk = startNewCycle(s.risk!, now)
-    if (s.risk.mode !== before) this.log('mode', `${before} -> ${s.risk.mode}`, { reason: 'new daily cycle' })
-
-    const decision = await this.choose(
-      (r) => decideDaily({ ranking: r, held: s.held, heldNow, account, snapshots, riskState: s.risk!, strategy: config.strategy, risk: config.risk, execution: config.execution, now }),
-      ranking,
-    )
-    s.cycleDay = today
-    this.log('decision', `${this.d.planOnly ? 'would decide: ' : ''}${decision.reason}`, { ...decision })
-    if (this.d.planOnly) {
-      if ('target' in decision) this.log('decision', 'sizes it would trade', { sizes: this.legs(decision.target, snapshots) })
-      return
-    }
-    switch (decision.action) {
-      case 'hold':
-        return
-      case 'cash':
-        if (s.held) s.exit = { urgency: 'normal', reason: decision.reason }
-        break
-      case 'resize': {
-        const sizes = this.legs(decision.target, snapshots)
-        s.plan = createPlan({ pairId: s.held!.id, reason: decision.reason, urgency: 'normal', targets: sizes, now })
-        s.purpose = 'resize'
-        break
-      }
-      case 'rotate':
-        s.exit = { urgency: 'normal', reason: decision.reason }
-        s.next = { kind: 'open', candidate: decision.candidate, reason: decision.reason, tries: 0 }
-        break
-      case 'enter':
-        s.next = { kind: 'open', candidate: decision.candidate, reason: decision.reason, tries: 0 }
-    }
-    this.save()
-    if (s.exit || s.plan) await this.work(now)
-    if (s.next && !s.exit && !s.plan) await this.openNext(now)
+    return slot
   }
 
   /** For tests and --once: wait for a background refresh to finish. */
@@ -458,11 +447,10 @@ export class Keeper {
 
   /** One line for the console. */
   summary(): string {
-    const { s } = this
-    const r = s.risk
+    const { risk: r, slots, mark } = this.s
     if (!r) return 'not started'
     const fall = (from: number) => pct(Math.max(0, 1 - r.index / from))
-    return `${usd(s.mark.equity)} · ${s.held ? `long ${s.held.long} / short ${s.held.short}` : 'cash'}${s.plan ? ` · ${s.purpose} in progress` : ''} · drawdown: from day high ${fall(r.dayHigh)}, day open ${fall(r.dayOpen)}, all-time high ${fall(r.highWater)} · ${r.mode}`
+    return `${usd(mark.equity)} · ${slots.length ? slots.map((x) => `${x.pair.long}/${x.pair.short}${x.purpose ? ` (${x.purpose})` : ''}`).join(', ') : 'cash'} · drawdown: from day high ${fall(r.dayHigh)}, day open ${fall(r.dayOpen)}, all-time high ${fall(r.highWater)} · ${r.mode}`
   }
 }
 

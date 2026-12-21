@@ -3,8 +3,9 @@ import { test } from 'node:test'
 import { riskDefaults, strategyDefaults } from '../src/risk/config.ts'
 import { rankPairs, refreshRanking, toSeries } from '../src/risk/signals.ts'
 import type { CoinHistory } from '../src/risk/signals.ts'
+import { CachedHistory } from '../src/risk/history.ts'
 import { DAY, HOUR } from '../src/types.ts'
-import type { AssetSnapshot, MarketData } from '../src/types.ts'
+import type { AssetSnapshot, FundingPoint, MarketData } from '../src/types.ts'
 
 const NOW = Date.UTC(2026, 5, 10, 0, 10)
 const TODAY = Date.UTC(2026, 5, 10)
@@ -49,7 +50,7 @@ test('expected funding is the worst of the three windows, and each must clear th
   assert.equal(rank([history('FADE', (h) => (h < 24 ? 0.08 : 3), wave), flat]).pairs.length, 0)
 })
 
-test('positive correlation is rewarded', () => {
+test('the better hedge ranks first, through its lower spread volatility', () => {
   const loose = { ...strategy, minCorrelation: -1 }
   const { pairs } = rank([history('BASE', 0, wave), history('SAME', 0.3, wave), history('INVERSE', 0.3, (k) => -wave(k))], { strategy: loose })
   assert.equal(pairs[0]!.short, 'SAME')
@@ -57,7 +58,8 @@ test('positive correlation is rewarded', () => {
   near(pairs[0]!.spreadVol, 0, 1e-6)
   const inverse = pairs.find((p) => p.short === 'INVERSE')!
   near(inverse.correlation, -1, 1e-6)
-  near(pairs[0]!.score - inverse.score, 0.3, 1e-6)
+  near(pairs[0]!.score, 0.3 / 0.01, 1e-6) // volatility is floored at 1% a day
+  near(inverse.score, 0.3 / inverse.spreadVol, 1e-9)
   assert.ok(!rank([history('BASE', 0, wave), history('INVERSE', 0.3, (k) => -wave(k))]).pairs.length)
 })
 
@@ -99,11 +101,11 @@ test('one absurd funding rate neither tops the ranking on size alone nor flatten
 test('illiquid, capped, isolated and delisted coins are left out, but the held pair is still measured', () => {
   const histories = ['A', 'B', 'C', 'D', 'E', 'F'].map((c, i) => history(c, i / 5, wave))
   const snapshots = [snap('A'), snap('B', { oiUsd: 4.9e6 }), snap('C', { dayVolumeUsd: 1e6 }), snap('D', { atOiCap: true }), snap('E', { isolatedOnly: true }), snap('F', { delisted: true })]
-  const r = rank(histories, { snapshots, held: { long: 'A', short: 'B' } })
+  const r = rank(histories, { snapshots, held: [{ id: 'p', long: 'A', short: 'B' }] })
   assert.equal(r.pairs.length, 0)
   assert.deepEqual(r.excluded.map((x) => x.coin), ['B', 'C', 'D', 'E', 'F'])
-  near(r.held!.apy30d, 0.2)
-  assert.equal(rank(histories, { snapshots, held: { long: 'A', short: 'GONE' } }).held, null)
+  near(r.held.p!.apy30d, 0.2)
+  assert.equal(rank(histories, { snapshots, held: [{ id: 'p', long: 'A', short: 'GONE' }] }).held.p, null)
 })
 
 function market(over: { fail?: string[]; coins?: string[] } = {}) {
@@ -128,11 +130,11 @@ test('refreshRanking loads only what passes the liquidity filter, plus the held 
   const r = await refreshRanking({ market: a.m, strategy, risk, now: NOW })
   assert.ok(!a.loaded.includes('SMALL'))
   assert.equal(r.universe, 10)
-  assert.equal(r.held, null)
+  assert.deepEqual(r.held, {})
   assert.equal(r.pairs[0]!.short, 'J')
   assert.equal(r.oiUsd.A, 5e7)
   const b = market()
-  const held = (await refreshRanking({ market: b.m, strategy, risk, now: NOW, held: { long: 'A', short: 'SMALL' } })).held
+  const held = (await refreshRanking({ market: b.m, strategy, risk, now: NOW, held: [{ id: 'p', long: 'A', short: 'SMALL' }] })).held.p
   assert.ok(b.loaded.includes('SMALL'))
   near(held!.apy30d, 1)
 })
@@ -143,4 +145,23 @@ test('a few failed loads are excluded with a reason; many stop the ranking', asy
   assert.ok(r.pairs.every((p) => p.short !== 'J'))
   await assert.rejects(refreshRanking({ market: market({ fail: ['H', 'I', 'J'] }).m, strategy, risk, now: NOW }), /3 of 10 coins/)
   await assert.rejects(refreshRanking({ market: market({ coins: [] }).m, strategy, risk, now: NOW }), /no markets/)
+})
+
+test('the history cache asks only for new payments, and gives the same answer as asking for everything', async () => {
+  const asked: [number, number][] = []
+  let candles = 0
+  const at = (end: number): FundingPoint[] => Array.from({ length: 800 }, (_, i) => ({ t: TODAY + (i - 760) * HOUR + 37, rate: i })).filter((p) => p.t <= end)
+  const cache = new CachedHistory({
+    snapshots: async () => [], book: async () => ({ bids: [], asks: [] }),
+    fundingHistory: async (_, start, end) => { asked.push([start, end]); return at(end).filter((p) => p.t > start) },
+    dailyCandles: async () => { candles++; return [] },
+  })
+  for (const h of [0, 1, 1, 3, 26]) {
+    const now = NOW + h * HOUR, start = now - 31 * DAY
+    assert.deepEqual(await cache.fundingHistory('A', start, now), at(now).filter((p) => p.t > start))
+    await cache.dailyCandles('A', start, now)
+  }
+  assert.equal(asked.length, 4) // the repeat within the hour cost nothing
+  assert.ok(asked.slice(1).every(([start, end]) => end - start < 25 * HOUR))
+  assert.equal(candles, 2) // once a UTC day
 })

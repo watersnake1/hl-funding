@@ -4,7 +4,7 @@
  *   npm run keeper -- run --paper [--capital N]   trade a simulated account at live prices (no key needed)
  *   npm run keeper -- run --plan                  one cycle on the real account, sending nothing
  *   npm run keeper -- run                         trade
- *   npm run keeper -- flatten                     close the held pair with limit orders, then exit
+ *   npm run keeper -- flatten [--now]             close every pair, then exit. --now crosses the spread at once
  *   npm run keeper -- resume                      lift a halt
  *   npm run keeper -- verify                      check the journal's hash chain
  *
@@ -15,7 +15,7 @@ import { join } from 'node:path'
 import { parseArgs } from 'node:util'
 import { auditDir, AuditLog, loadJson, verifyJournal } from './audit.ts'
 import { loadConfig } from './config.ts'
-import { emptyState, Keeper, type KeeperState } from './cycle.ts'
+import { emptyState, Keeper, STATE_VERSION, type KeeperState } from './cycle.ts'
 import { loadEnvFile, loadSettings } from './env.ts'
 import { HyperliquidExchange } from './exchange/hyperliquid.ts'
 import { newPaperBook, PaperExchange, type PaperBook } from './exchange/paper.ts'
@@ -24,7 +24,7 @@ import { refreshRanking } from './risk/signals.ts'
 import { dayKey, type AuditEvent, type Exchange } from './types.ts'
 
 const COMMANDS = ['status', 'rank', 'run', 'flatten', 'resume', 'verify'] as const
-const USAGE = `usage: npm run keeper -- <${COMMANDS.join(' | ')}> [--network testnet|mainnet] [--paper] [--capital USD] [--plan] [--once] [--confirm-mainnet]`
+const USAGE = `usage: npm run keeper -- <${COMMANDS.join(' | ')}> [--network testnet|mainnet] [--paper] [--capital USD] [--plan] [--once] [--now] [--confirm-mainnet]`
 const pct = (x: number) => `${(x * 100).toFixed(1)}%`
 const stamp = () => new Date().toISOString().slice(0, 19).replace('T', ' ')
 const sleep = (ms: number, signal: AbortSignal) => new Promise<void>((r) => {
@@ -37,7 +37,7 @@ async function main() {
     allowPositionals: true,
     options: {
       network: { type: 'string' }, paper: { type: 'boolean' }, plan: { type: 'boolean' }, once: { type: 'boolean' },
-      capital: { type: 'string' }, 'confirm-mainnet': { type: 'boolean' }, help: { type: 'boolean' },
+      capital: { type: 'string' }, now: { type: 'boolean' }, 'confirm-mainnet': { type: 'boolean' }, help: { type: 'boolean' },
     },
   })
   const command = positionals[0]
@@ -69,7 +69,7 @@ async function main() {
       const r = await refreshRanking({ market: live, strategy: config.strategy, risk: config.risk, now: Date.now(), onProgress: (n, of, coin) => process.stderr.write(`\r${n}/${of} ${coin.padEnd(12)}`) })
       process.stderr.write('\r')
       console.log(`${network}: ${r.universe} coins pass the liquidity rules, ${r.pairs.length} pairs qualify`)
-      console.table(r.pairs.slice(0, 15).map((p) => ({ long: p.long, short: p.short, 'expected APY': pct(p.expectedApy), '30d': pct(p.apy30d), '7d': pct(p.apy7d), '24h': pct(p.apy24h), correlation: p.correlation.toFixed(2), 'spread vol/day': pct(p.spreadVol), score: p.score.toFixed(3) })))
+      console.table(r.pairs.slice(0, 15).map((p) => ({ long: p.long, short: p.short, 'expected APY': pct(p.expectedApy), '30d': pct(p.apy30d), '7d': pct(p.apy7d), '24h': pct(p.apy24h), correlation: p.correlation.toFixed(2), 'spread vol/day': pct(p.spreadVol), score: p.score.toFixed(1) })))
       return
     }
     if (!paper && !live.address) throw new Error('set HL_ACCOUNT_ADDRESS (and HL_AGENT_KEY to trade) in keeper/.env, or use --paper')
@@ -92,10 +92,10 @@ async function main() {
         if (!a.ok) process.exitCode = 1
       }
       const { risk } = config
-      console.log(`limits: intraday ${pct(risk.intradayDrawdown)}, daily ${pct(risk.dailyDrawdown)}, total ${pct(risk.totalDrawdown)}, ${risk.maxGrossLeverage}x gross, open interest from $${risk.minOiUsd.toLocaleString('en-US')}`)
-      const s = loadJson<KeeperState>(join(auditDir(target), 'state.json'), 1)
+      console.log(`limits: intraday ${pct(risk.intradayDrawdown)}, daily ${pct(risk.dailyDrawdown)}, total ${pct(risk.totalDrawdown)}, ${risk.maxGrossLeverage}x gross over up to ${config.strategy.maxPairs} pairs, open interest from $${risk.minOiUsd.toLocaleString('en-US')}`)
+      const s = loadJson<KeeperState>(join(auditDir(target), 'state.json'), STATE_VERSION)
       if (!s?.risk) return void console.log('the keeper has not run on this account yet')
-      console.log(`${s.held ? `holding long ${s.held.long} / short ${s.held.short} since ${new Date(s.held.openedAt).toISOString()}` : 'in cash'} · ${s.risk.mode}${s.risk.modeReason ? `: ${s.risk.modeReason}` : ''} · ${pct(totalDrawdown(s.risk))} below the all-time high · last mark $${s.mark.equity.toFixed(2)}`)
+      console.log(`${s.slots.length ? `holding ${s.slots.map((x) => `long ${x.pair.long} / short ${x.pair.short}`).join(', ')}` : 'in cash'} · ${s.risk.mode}${s.risk.modeReason ? `: ${s.risk.modeReason}` : ''} · ${pct(totalDrawdown(s.risk))} below the all-time high · last mark $${s.mark.equity.toFixed(2)}`)
       return
     }
 
@@ -109,9 +109,9 @@ async function main() {
     const audit = new AuditLog(o.plan ? { ...target, dataDir: join(dataDir, 'plan') } : target)
     try {
       const now = Date.now()
-      const saved = o.plan ? loadJson<KeeperState>(join(auditDir(target), 'state.json'), 1) : audit.loadState<KeeperState>(1)
+      const saved = o.plan ? loadJson<KeeperState>(join(auditDir(target), 'state.json'), STATE_VERSION) : audit.loadState<KeeperState>(STATE_VERSION)
       const state = saved ?? emptyState(now)
-      if (o.plan) Object.assign(state, { cycleDay: null, cursor: now, startedAt: now })
+      if (o.plan) Object.assign(state, { cycle: null, cursor: now, startedAt: now })
 
       if (command === 'resume') {
         if (state.risk?.mode !== 'halted') return void console.log('not halted: nothing to resume')
@@ -143,9 +143,8 @@ async function main() {
       const stop = new AbortController()
       for (const s of ['SIGINT', 'SIGTERM'] as const) process.once(s, () => { console.log(`${stamp()} ${s}: finishing this step, then stopping`); stop.abort() })
       if (command === 'flatten') {
-        if (!state.held) return void console.log('the keeper holds no pair: nothing to close')
-        keeper.requestExit('closed by hand')
-        state.cycleDay = dayKey(now) // no new pair today
+        if (!state.slots.length) return void console.log('the keeper holds no pair: nothing to close')
+        keeper.closeAll('closed by hand', o.now ? 'risk' : 'normal')
       }
 
       const once = o.once || o.plan
@@ -158,10 +157,10 @@ async function main() {
         } catch (e) {
           audit.log({ at: Date.now(), kind: 'error', reason: `tick failed, will retry: ${(e as Error).message}` })
         }
-        if (command === 'flatten' && !state.held && !state.plan) break
+        if (command === 'flatten' && !state.slots.length) break
         if (once) {
           // Start tracking, refresh, decide: a few passes at most, in case the refresh fails.
-          if (!state.risk || state.plan || (state.cycleDay === dayKey(Date.now()) && !keeper.refreshing) || ++passes >= 5) break
+          if (!state.risk || keeper.upToDate || ++passes >= 5) break
           await keeper.settled()
           await sleep(1000, stop.signal)
           continue

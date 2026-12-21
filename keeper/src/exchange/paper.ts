@@ -69,7 +69,7 @@ export class PaperExchange implements Exchange {
   }
 
   snapshots(): Promise<AssetSnapshot[]> { return this.#m.snapshots() }
-  fundingHistory(coin: string, startMs: number, endMs: number): Promise<FundingPoint[]> { return this.#m.fundingHistory(coin, startMs, endMs) }
+  fundingHistory(coin: string, startMs: number, endMs: number, bulk?: boolean): Promise<FundingPoint[]> { return this.#m.fundingHistory(coin, startMs, endMs, bulk) }
   dailyCandles(coin: string, startMs: number, endMs: number): Promise<Candle[]> { return this.#m.dailyCandles(coin, startMs, endMs) }
   book(coin: string): Promise<Book> { return this.#m.book(coin) }
 

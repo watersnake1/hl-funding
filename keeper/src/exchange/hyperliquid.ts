@@ -357,10 +357,7 @@ export class HyperliquidExchange implements Exchange {
     }
   }
 
-  async fundingHistory(coin: string, startMs: number, endMs: number): Promise<FundingPoint[]> {
-    const hours = Math.max(0, (endMs - startMs) / HOUR)
-    // A long window is the daily refresh; a short one is a held coin's latest payments, which the risk loop waits for.
-    const bulk = hours > 48
+  async fundingHistory(coin: string, startMs: number, endMs: number, bulk = endMs - startMs > 48 * HOUR): Promise<FundingPoint[]> {
     const rows = await this.#pages(
       (from) => this.#read(20, () => this.#info.fundingHistory({ coin, startTime: from, endTime: endMs }), { bulk, estRows: Math.min(TIME_PAGE, (endMs - from) / HOUR) }),
       startMs + 1,

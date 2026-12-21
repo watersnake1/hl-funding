@@ -5,7 +5,7 @@
  *   1. applyFlows      if deposits or withdrawals arrived since the last tick
  *   2. markToMarket    with the equity just read
  *   3. assessRisk      -> verdict
- *   4. applyVerdict    then act on it (close, and for 'rebalance' open a replacement)
+ *   4. applyVerdict    then act on it
  */
 import { dayKey } from '../types.ts'
 import type { AccountState, AssetSnapshot, Breach, HeldPair, RiskConfig, RiskState, RiskVerdict, Transfer } from '../types.ts'
@@ -75,7 +75,23 @@ export function suspectReading(input: { previous: AccountState; current: Account
 const fall = (from: number, to: number) => (from > 0 ? Math.max(0, Math.round((1 - to / from) * 1e9) / 1e9) : 0)
 export const totalDrawdown = (s: RiskState) => fall(s.highWater, s.index)
 
-const SEVERITY = { none: 0, rebalance: 1, cash: 2, halt: 3 } as const
+/** What the pair has gained or lost since the account stood at its day high. */
+export const sinceDayHigh = (h: HeldPair) => h.pnl - h.pnlAtDayHigh
+
+/**
+ * Mark each pair's own P&L, so that a fall can be traced to the pair that caused it. Call after markToMarket.
+ * `before` is the risk state before this mark: a new day measures from the last mark of the old one.
+ */
+export function markPairs(pairs: HeldPair[], account: AccountState, before: RiskState, after: RiskState): HeldPair[] {
+  return pairs.map((h) => {
+    const pnl = account.positions.filter((p) => p.coin === h.long || p.coin === h.short).reduce((sum, p) => sum + p.unrealizedPnl, 0)
+    if (!Number.isFinite(pnl)) return h
+    const start = before.day === after.day ? h.pnlAtDayHigh : h.pnl
+    return { ...h, pnl, pnlAtDayHigh: after.index >= after.dayHigh ? pnl : start }
+  })
+}
+
+const SEVERITY = { none: 0, cash: 1, halt: 2 } as const
 type Action = keyof typeof SEVERITY
 const pct = (x: number) => `${(x * 100).toFixed(1)}%`
 
@@ -83,21 +99,22 @@ const pct = (x: number) => `${(x * 100).toFixed(1)}%`
  * Check every limit. The most severe action wins and every breach is listed. Breaches whose rule starts with `warn_`
  * are for the log only: read `action`, not `breaches.length`, to decide whether to act.
  *
- * Keep passing `held` until its close has finished: 'cash' and 'halt' come back every tick until then, so a restart
- * picks the exit up again. Once `held` is null, only something that tightens the current mode is returned.
+ * Keep passing a pair until its close has finished: verdicts come back every tick until then, so a restart picks the
+ * exit up again. With nothing held, only something that tightens the current mode is returned.
  */
 export function assessRisk(input: {
   /** Already marked to `account.equity`. */
   state: RiskState
   account: AccountState
-  held: HeldPair | null
+  held: HeldPair[]
   snapshots: AssetSnapshot[]
   risk: RiskConfig
-  /** An order plan is running, so sizes are expected to be off target. */
-  planActive: boolean
+  /** Ids of pairs whose orders are being worked, so sizes are expected to be off target. */
+  working: Set<string>
 }): RiskVerdict {
-  const { state, account, held, snapshots, risk, planActive } = input
+  const { state, account, held, snapshots, risk, working } = input
   const breaches: Breach[] = []
+  const close = new Map<string, string>()
   let action: Action = 'none'
   const breach = (severity: Action, rule: string, value: number, limit: number, detail: string) => {
     breaches.push({ rule, value, limit, detail })
@@ -110,15 +127,18 @@ export function assessRisk(input: {
   if (!usableEquity(account.equity)) {
     // Not a 100% loss: more likely a failed read or an emptied account. Closing on it could dump a healthy pair.
     breach('none', 'warn_bad_data', account.equity, MIN_EQUITY_USD, `Equity read as ${account.equity}. Risk limits cannot be checked until it reads correctly.`)
-    return { action, breaches, metrics: { equity: account.equity, index: state.index, dailyDrawdown, intradayDrawdown, totalDrawdown: total, marginRatio: NaN, grossLeverage: NaN } }
+    return { action, close: [], breaches, metrics: { equity: account.equity, index: state.index, dailyDrawdown, intradayDrawdown, totalDrawdown: total, marginRatio: NaN, grossLeverage: NaN } }
   }
 
   if (total >= risk.totalDrawdown)
     breach('halt', 'total_drawdown', total, risk.totalDrawdown, `Down ${pct(total)} from the all-time high.`)
   if (dailyDrawdown >= risk.dailyDrawdown)
     breach('cash', 'daily_drawdown', dailyDrawdown, risk.dailyDrawdown, `Down ${pct(dailyDrawdown)} since the day opened.`)
-  if (intradayDrawdown >= risk.intradayDrawdown)
-    breach('rebalance', 'intraday_drawdown', intradayDrawdown, risk.intradayDrawdown, `Down ${pct(intradayDrawdown)} from today's high.`)
+  if (intradayDrawdown >= risk.intradayDrawdown) {
+    const worst = [...held].sort((a, b) => sinceDayHigh(a) - sinceDayHigh(b))[0]
+    breach('none', 'intraday_drawdown', intradayDrawdown, risk.intradayDrawdown, `Down ${pct(intradayDrawdown)} from today's high.${worst ? ` Most of it is long ${worst.long} / short ${worst.short}.` : ''}`)
+    if (worst) close.set(worst.id, 'intraday_drawdown')
+  }
 
   const notional = account.positions.reduce((sum, p) => sum + Math.abs(p.size * p.mark), 0)
   const grossLeverage = notional / account.equity
@@ -130,56 +150,57 @@ export function assessRisk(input: {
   if (grossLeverage >= risk.maxGrossLeverage * LEVERAGE_DRIFT)
     breach('cash', 'gross_leverage', grossLeverage, risk.maxGrossLeverage * LEVERAGE_DRIFT, `Positions are ${grossLeverage.toFixed(2)}x equity against a limit of ${risk.maxGrossLeverage}x.`)
 
-  if (held) {
-    for (const coin of [held.long, held.short]) {
-      const target = held.sizes[coin] ?? 0
+  for (const pair of held) {
+    const leave = (rule: string, value: number, limit: number, detail: string) => {
+      breach('none', rule, value, limit, detail)
+      close.set(pair.id, rule)
+    }
+    for (const coin of [pair.long, pair.short]) {
+      const target = pair.sizes[coin] ?? 0
       const size = account.positions.find((p) => p.coin === coin)?.size ?? 0
-      if (!planActive && target !== 0 && !(Math.abs(size / target - 1) <= LEG_TOLERANCE))
-        breach('cash', 'leg_mismatch', size, target, `${coin} is ${size}, expected ${target}: liquidated, auto-deleveraged or traded by hand. The other leg is not hedged.`)
+      if (!working.has(pair.id) && target !== 0 && !(Math.abs(size / target - 1) <= LEG_TOLERANCE))
+        leave('leg_mismatch', size, target, `${coin} is ${size}, expected ${target}: liquidated, auto-deleveraged or traded by hand. The other leg is not hedged.`)
 
       const s = snapshots.find((x) => x.coin === coin)
       if (!s) {
         breach('none', 'warn_no_snapshot', 0, 0, `No market data for ${coin}, so its open interest cannot be checked.`)
         continue
       }
-      if (s.delisted) breach('rebalance', 'delisted', 1, 0, `${coin} has been delisted.`)
-      const entryOi = held.entryOiUsd[coin]
+      if (s.delisted) leave('delisted', 1, 0, `${coin} has been delisted.`)
+      const entryOi = pair.entryOiUsd[coin]
       if (entryOi && entryOi > 0) {
         const drop = 1 - s.oiUsd / entryOi
         if (drop >= risk.oiCollapse)
-          breach('rebalance', 'oi_collapse', drop, risk.oiCollapse, `${coin} open interest fell ${pct(drop)} since entry, from ${usd(entryOi)} to ${usd(s.oiUsd)}.`)
+          leave('oi_collapse', drop, risk.oiCollapse, `${coin} open interest fell ${pct(drop)} since entry, from ${usd(entryOi)} to ${usd(s.oiUsd)}.`)
       }
     }
     const rate = (coin: string) => snapshots.find((s) => s.coin === coin)?.fundingHourly ?? NaN
-    const apy = (rate(held.short) - rate(held.long)) * HOURS_PER_YEAR
+    const apy = (rate(pair.short) - rate(pair.long)) * HOURS_PER_YEAR
     if (apy <= REVERSED_FUNDING_APY)
-      breach('none', 'warn_funding_reversed', apy, REVERSED_FUNDING_APY, `The pair is currently paying ${pct(-apy)} a year. The daily cycle decides whether to leave.`)
+      breach('none', 'warn_funding_reversed', apy, REVERSED_FUNDING_APY, `Long ${pair.long} / short ${pair.short} is currently paying ${pct(-apy)} a year. The next cycle decides whether to leave.`)
   }
   for (const p of account.positions) {
-    if (!planActive && p.coin !== held?.long && p.coin !== held?.short && Math.abs(p.size * p.mark) >= 10)
-      breach('none', 'warn_unknown_position', p.size, 0, `${p.coin} position of ${p.size} is not part of the held pair.`)
+    if (!held.some((h) => p.coin === h.long || p.coin === h.short) && Math.abs(p.size * p.mark) >= 10)
+      breach('none', 'warn_unknown_position', p.size, 0, `${p.coin} position of ${p.size} is not part of a held pair.`)
   }
 
   // Read through a function: TypeScript does not see that breach() assigned `action`.
   const worst = (): Action => action
   let result = worst()
-  if (result === 'rebalance' && state.lastEntryDay === state.day) result = 'cash' // one new pair a day, whatever the reason
-  if (!held) {
-    const mode = { active: SEVERITY.rebalance, cash: SEVERITY.cash, halted: SEVERITY.halt }[state.mode]
+  if (!held.length) {
+    const mode = { active: SEVERITY.none, cash: SEVERITY.cash, halted: SEVERITY.halt }[state.mode]
     if (SEVERITY[result] <= mode) result = 'none'
   }
-  return { action: result, breaches, metrics: { equity: account.equity, index: state.index, dailyDrawdown, intradayDrawdown, totalDrawdown: total, marginRatio, grossLeverage } }
+  return { action: result, close: [...close].map(([id, reason]) => ({ id, reason })), breaches, metrics: { equity: account.equity, index: state.index, dailyDrawdown, intradayDrawdown, totalDrawdown: total, marginRatio, grossLeverage } }
 }
 
 export function applyVerdict(state: RiskState, verdict: RiskVerdict, now: number): RiskState {
   const reason = verdict.breaches.filter((b) => !b.rule.startsWith('warn_')).map((b) => b.detail).join(' ')
   switch (verdict.action) {
     case 'none':
-      return state
-    case 'rebalance':
-      // This fall has been acted on. Measure the replacement from here, or it would be closed on its first tick.
+      // An intraday fall has been acted on by closing a pair. Measure from here, or the next pair would go on the next tick.
       // The day's open stays, so the daily limit still counts the whole loss.
-      return { ...state, dayHigh: state.index }
+      return verdict.close.some((c) => c.reason === 'intraday_drawdown') ? { ...state, dayHigh: state.index } : state
     case 'cash':
       return state.mode === 'active' ? { ...state, mode: 'cash', modeReason: reason, modeSince: now } : state
     case 'halt':
@@ -187,7 +208,7 @@ export function applyVerdict(state: RiskState, verdict: RiskVerdict, now: number
   }
 }
 
-/** Call at the start of each daily cycle. A halt stays; so does a stop from earlier the same day, whose loss still counts. */
+/** Call at the start of each cycle. A halt stays; so does a stop from earlier the same UTC day, whose loss still counts. */
 export function startNewCycle(state: RiskState, now: number): RiskState {
   if (state.mode !== 'cash' || (state.modeSince !== undefined && dayKey(state.modeSince) >= dayKey(now))) return state
   const { modeReason: _r, modeSince: _s, ...rest } = state
@@ -201,13 +222,9 @@ export function resume(state: RiskState, now: number): RiskState {
   return { ...rest, mode: 'active', highWater: state.index, day: dayKey(now), dayOpen: state.index, dayHigh: state.index }
 }
 
-/** Whether a new pair may be opened now. */
-export function canOpen(state: RiskState, now: number): { ok: true } | { ok: false; reason: string } {
+/** Whether new pairs may be opened. */
+export function canOpen(state: RiskState): { ok: true } | { ok: false; reason: string } {
   if (state.mode === 'halted') return { ok: false, reason: `halted until a person resumes: ${state.modeReason ?? 'no reason recorded'}` }
-  if (state.mode === 'cash') return { ok: false, reason: `in cash until the next daily cycle: ${state.modeReason ?? 'no reason recorded'}` }
-  if (state.lastEntryDay === dayKey(now)) return { ok: false, reason: 'a new pair was already opened today' }
+  if (state.mode === 'cash') return { ok: false, reason: `in cash until the next UTC day: ${state.modeReason ?? 'no reason recorded'}` }
   return { ok: true }
 }
-
-/** Call when the first order of a new pair is sent. Resizing a held pair does not count. */
-export const recordEntry = (state: RiskState, now: number): RiskState => ({ ...state, lastEntryDay: dayKey(now) })

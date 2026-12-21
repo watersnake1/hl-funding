@@ -148,7 +148,7 @@ test('days and pairs are booked once, and state survives', () => {
   let log = new AuditLog(t)
   log.recordFills(fills, () => 'p1')
   log.recordFunding(funding, () => 'p1')
-  const pair: HeldPair = { id: 'p1', long: 'A', short: 'B', openedAt: DAY1, sizes: { A: 4, B: -40 }, entryOiUsd: {}, equityAtOpen: 1000, reason: 'best, by "far"' }
+  const pair: HeldPair = { id: 'p1', long: 'A', short: 'B', openedAt: DAY1, sizes: { A: 4, B: -40 }, entryOiUsd: {}, pnl: 0, pnlAtDayHigh: 0, equityAtOpen: 1000, reason: 'best, by "far"' }
   const day = { day: '2026-12-20', at: DAY2, open: { equity: 1000, unrealized: 0 }, close: { equity: 998.6, unrealized: 0 }, openIndex: 1, closeIndex: 0.9986, totalDrawdown: 0.0014 }
   near(log.recordPairClose({ pair, closedAt: DAY2, closeReason: 'rotation' })!.net, 21)
   near(log.recordDay(day)!.unexplained, 0)

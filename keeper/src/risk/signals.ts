@@ -1,4 +1,4 @@
-/** The daily refresh: load every tradable coin's funding and prices, and rank the pairs. */
+/** The refresh: load every tradable coin's funding and prices, and rank the pairs. */
 import { DAY, HOUR } from '../types.ts'
 import type { AssetSnapshot, Candle, FundingPoint, MarketData, PairCandidate, Ranking, RiskConfig, StrategyConfig } from '../types.ts'
 
@@ -8,6 +8,8 @@ export const HOURS_PER_YEAR = 24 * 365
  * It also stops one extreme pair from flattening every other funding score.
  */
 export const MAX_EXPECTED_APY = 1
+/** Daily. The calmest pairs still gap, so no pair is treated as steadier than this. */
+export const MIN_SPREAD_VOL = 0.01
 const CONCURRENCY = 4
 /** Ranking on less than this share of the universe could pick a pair only because better ones failed to load. */
 const MAX_FAILED_SHARE = 0.2
@@ -25,15 +27,15 @@ export interface CoinSeries {
   returns: Float64Array
 }
 
+export type HeldCoins = { id: string; long: string; short: string }
+
 export interface RankResult {
   pairs: PairCandidate[]
   excluded: { coin: string; reason: string }[]
   /** Coins that were ranked. */
   universe: number
-  /** The highest expected APY, which funding scores are relative to. */
-  topApy: number
-  /** Today's numbers for the held pair, even when it no longer passes the entry filters. Null when its data is missing. */
-  held: PairCandidate | null
+  /** Current numbers for each held pair by id, even when it no longer passes the entry filters. Null when its data is missing. */
+  held: Record<string, PairCandidate | null>
 }
 
 /** Why this coin cannot be traded, or null. `slack` below 1 lowers the liquidity floors, for judging a coin already held. */
@@ -128,18 +130,15 @@ function measure(long: CoinSeries, short: CoinSeries): Unscored {
   }
 }
 
-/** The dashboard's formula, except that positive correlation is rewarded: it is what makes one long and one short cancel out. */
-function withScore({ days: _, ...p }: Unscored, topApy: number, s: StrategyConfig): PairCandidate {
-  const funding = topApy > 0 ? Math.max(0, Math.min(1, p.expectedApy / topApy)) : 0
-  return { ...p, score: s.fundingWeight * funding + (s.correlationWeight * (1 + p.correlation)) / 2 }
+/** Funding per unit of price risk between the legs. Well-hedged pairs have low spread volatility, so correlation counts through it. */
+function withScore({ days: _, ...p }: Unscored): PairCandidate {
+  return { ...p, score: p.expectedApy / Math.max(p.spreadVol, MIN_SPREAD_VOL) }
 }
 
-/** Today's numbers for one named pair, whether or not it passes the entry filters. */
-export function evaluatePair(input: { long: CoinSeries; short: CoinSeries; topApy: number; strategy: StrategyConfig }): PairCandidate {
-  return withScore(measure(input.long, input.short), input.topApy, input.strategy)
-}
+/** Current numbers for one named pair, whether or not it passes the entry filters. */
+export const evaluatePair = (long: CoinSeries, short: CoinSeries): PairCandidate => withScore(measure(long, short))
 
-export function rankSeries(series: CoinSeries[], strategy: StrategyConfig): { pairs: PairCandidate[]; topApy: number } {
+export function rankSeries(series: CoinSeries[], strategy: StrategyConfig): PairCandidate[] {
   const found: Unscored[] = []
   for (let i = 0; i < series.length; i++) {
     for (let j = i + 1; j < series.length; j++) {
@@ -151,21 +150,20 @@ export function rankSeries(series: CoinSeries[], strategy: StrategyConfig): { pa
       found.push(p)
     }
   }
-  const topApy = found.reduce((top, p) => Math.max(top, p.expectedApy), 0)
-  const pairs = found.map((p) => withScore(p, topApy, strategy)).sort((a, b) => b.score - a.score || b.expectedApy - a.expectedApy)
-  return { pairs, topApy }
+  return found.map(withScore).sort((a, b) => b.score - a.score || b.expectedApy - a.expectedApy)
 }
 
-/** Rank from histories already in memory. Coins of the held pair are measured even if they fail the entry filters. */
+/** Rank from histories already in memory. Coins of held pairs are measured even if they fail the entry filters. */
 export function rankPairs(input: {
   histories: CoinHistory[]
   snapshots: AssetSnapshot[]
   strategy: StrategyConfig
   risk: RiskConfig
   now: number
-  held?: { long: string; short: string } | null
+  held?: HeldCoins[]
 }): RankResult {
-  const { strategy, risk, now, held } = input
+  const { strategy, risk, now, held = [] } = input
+  const heldCoins = new Set(held.flatMap((h) => [h.long, h.short]))
   const history = new Map(input.histories.map((h) => [h.coin, h]))
   const excluded: { coin: string; reason: string }[] = []
   const series: CoinSeries[] = []
@@ -173,7 +171,7 @@ export function rankPairs(input: {
   for (const snapshot of input.snapshots) {
     const { coin } = snapshot
     const problem = entryProblem(snapshot, risk)
-    const isHeld = coin === held?.long || coin === held?.short
+    const isHeld = heldCoins.has(coin)
     if (problem) excluded.push({ coin, reason: problem })
     if (problem && !isHeld) continue
     const h = history.get(coin)
@@ -185,9 +183,11 @@ export function rankPairs(input: {
     if (isHeld) heldSeries.set(coin, s)
     if (!problem) series.push(s)
   }
-  const { pairs, topApy } = rankSeries(series, strategy)
-  const long = held && heldSeries.get(held.long), short = held && heldSeries.get(held.short)
-  return { pairs, topApy, excluded, universe: series.length, held: long && short ? evaluatePair({ long, short, topApy, strategy }) : null }
+  const measured = held.map((h): [string, PairCandidate | null] => {
+    const long = heldSeries.get(h.long), short = heldSeries.get(h.short)
+    return [h.id, long && short ? evaluatePair(long, short) : null]
+  })
+  return { pairs: rankSeries(series, strategy), excluded, universe: series.length, held: Object.fromEntries(measured) }
 }
 
 /** coinProblem, plus what matters only when opening. */
@@ -196,23 +196,24 @@ export function entryProblem(s: AssetSnapshot, risk: RiskConfig): string | null 
 }
 
 /**
- * Refresh everything and rank. `held` is always loaded and measured, and comes back as `.held`
- * (null when its data did not load) to pass to decideDaily.
+ * Refresh everything and rank. Held pairs are always loaded and measured, and come back in `.held`
+ * (null when the data did not load) to pass to decide().
  */
 export async function refreshRanking(input: {
   market: MarketData
   strategy: StrategyConfig
   risk: RiskConfig
   now: number
-  held?: { long: string; short: string } | null
+  held?: HeldCoins[]
   onProgress?: (done: number, total: number, coin: string) => void
-}): Promise<Ranking & { held: PairCandidate | null }> {
-  const { market, strategy, risk, now, held, onProgress } = input
+}): Promise<Ranking & { held: RankResult['held'] }> {
+  const { market, strategy, risk, now, held = [], onProgress } = input
+  const heldCoins = new Set(held.flatMap((h) => [h.long, h.short]))
   const snapshots = await market.snapshots()
   if (snapshots.length === 0) throw new Error('The exchange returned no markets, so nothing can be ranked.')
 
   // Filter on the snapshot first: each coin's history costs rate limit.
-  const wanted = snapshots.filter((s) => !entryProblem(s, risk) || s.coin === held?.long || s.coin === held?.short)
+  const wanted = snapshots.filter((s) => !entryProblem(s, risk) || heldCoins.has(s.coin))
   const queue = wanted.map((s) => s.coin)
   const start = now - (strategy.lookbackDays + 1) * DAY
   const histories: CoinHistory[] = []
@@ -221,7 +222,7 @@ export async function refreshRanking(input: {
   const worker = async () => {
     for (let coin = queue.shift(); coin !== undefined; coin = queue.shift()) {
       try {
-        const funding = await market.fundingHistory(coin, start, now)
+        const funding = await market.fundingHistory(coin, start, now, true)
         const candles = await market.dailyCandles(coin, start, now)
         histories.push({ coin, funding, candles })
       } catch (e) {

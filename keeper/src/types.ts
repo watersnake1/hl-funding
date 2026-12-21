@@ -43,8 +43,9 @@ export interface Book { bids: BookLevel[]; asks: BookLevel[] }
 
 export interface MarketData {
   snapshots(): Promise<AssetSnapshot[]>
-  /** Every hourly payment in (startMs, endMs], oldest first. The API returns at most 500 rows a call: page until done. */
-  fundingHistory(coin: string, startMs: number, endMs: number): Promise<FundingPoint[]>
+  /** Every hourly payment in (startMs, endMs], oldest first. The API returns at most 500 rows a call: page until done.
+   *  `bulk` marks calls that must not delay the risk loop; by default long windows are bulk. */
+  fundingHistory(coin: string, startMs: number, endMs: number, bulk?: boolean): Promise<FundingPoint[]>
   dailyCandles(coin: string, startMs: number, endMs: number): Promise<Candle[]>
   book(coin: string): Promise<Book>
 }
@@ -161,6 +162,9 @@ export interface HeldPair {
   long: string
   short: string
   openedAt: number
+  /** Unrealized P&L of both legs at the last mark, and when the account last stood at its day high. */
+  pnl: number
+  pnlAtDayHigh: number
   /** Signed target sizes, updated on resize. */
   sizes: Record<string, number>
   /** OI of each leg at entry. */
@@ -171,14 +175,14 @@ export interface HeldPair {
 
 export interface PairTarget { long: string; short: string; legNotionalUsd: number }
 
-export type PortfolioDecision =
-  | { action: 'hold'; reason: string }
-  | { action: 'resize'; target: PairTarget; reason: string }
-  | { action: 'enter'; target: PairTarget; candidate: PairCandidate; reason: string }
-  /** Close the held pair and open the target. */
-  | { action: 'rotate'; target: PairTarget; candidate: PairCandidate; reason: string }
-  /** Close the held pair (if any) and hold USDC until the next daily cycle. */
-  | { action: 'cash'; reason: string }
+/** What one cycle wants done. Anything not mentioned is held. */
+export interface CycleDecision {
+  close: { id: string; reason: string }[]
+  resize: { id: string; target: PairTarget; reason: string }[]
+  open: { target: PairTarget; candidate: PairCandidate; reason: string }[]
+  /** Why nothing more was done. */
+  note: string
+}
 
 // ── risk state and verdicts (risk/) ───────────────────────────────────────────
 
@@ -192,24 +196,23 @@ export interface RiskState {
   day: string
   dayOpen: number
   dayHigh: number
-  /** cash: no new pair until the next daily cycle. halted: no new pair until a person runs `resume`. */
+  /** cash: no new pair until the next UTC day. halted: no new pair until a person runs `resume`. */
   mode: 'active' | 'cash' | 'halted'
   modeReason?: string
   modeSince?: number
-  /** UTC day a new pair was last opened: at most one a day, whatever the reason. */
-  lastEntryDay?: string
 }
 
 export interface Breach { rule: string; value: number; limit: number; detail: string }
 
 export interface RiskVerdict {
   /**
-   * none       carry on
-   * rebalance  close the pair now and open the best replacement
-   * cash       close the pair now and wait for the next daily cycle
-   * halt       close the pair now and stay out until a person resumes
+   * none  carry on, apart from the pairs named in `close`
+   * cash  close everything now and stay out until the next UTC day
+   * halt  close everything now and stay out until a person resumes
    */
-  action: 'none' | 'rebalance' | 'cash' | 'halt'
+  action: 'none' | 'cash' | 'halt'
+  /** Single pairs to close now. Their coins are barred for a while. */
+  close: { id: string; reason: string }[]
   breaches: Breach[]
   metrics: { equity: number; index: number; dailyDrawdown: number; intradayDrawdown: number; totalDrawdown: number; marginRatio: number; grossLeverage: number }
 }
@@ -218,10 +221,14 @@ export interface RiskVerdict {
 
 export interface StrategyConfig {
   lookbackDays: number
-  /** Entry floor for every funding measure, and exit floor for a held pair (user's rule: 9%). */
+  /** Entry floor for every funding measure. */
   minApy: number
-  fundingWeight: number
-  correlationWeight: number
+  /** A held pair is closed when its expected APY falls below this. Lower than minApy, because leaving costs money too. */
+  exitApy: number
+  /** Pairs held at once, each with an equal share of the size limits. No coin is in two pairs. */
+  maxPairs: number
+  /** Coins of any pair closed by a risk limit are not traded again for this long. */
+  cooldownHours: number
   minHistoryDays: number
   minCorrelation: number
   maxSpreadVol: number
@@ -241,7 +248,7 @@ export interface RiskConfig {
   deriskDrawdown: number
   /** Both legs' notional over equity. */
   maxGrossLeverage: number
-  /** Size so a move of this many daily standard deviations of the spread costs no more than dailyDrawdown. */
+  /** Size so a move of this many daily standard deviations of the spread, in independent pairs, costs no more than dailyDrawdown. */
   volStressSigmas: number
   /** Leverage setting sent to the exchange (margin headroom, not position size). */
   exchangeLeverage: number
@@ -263,6 +270,8 @@ export interface ExecutionConfig {
   repriceMs: number
   /** The same for risk exits, which are priced through the spread from the start. */
   riskRepriceMs: number
+  /** Prices posted as maker before crossing the spread. Once the other leg has filled, only one, so no leg waits long unhedged. */
+  passiveAttempts: number
   /** Give up on an ENTRY after this many prices. Exits never give up. */
   maxEntryAttempts: number
   /** How far past the touch a crossing limit may go: normal reprices, and risk exits. */
@@ -277,7 +286,8 @@ export interface KeeperConfig {
   strategy: StrategyConfig
   risk: RiskConfig
   execution: ExecutionConfig
-  /** Minutes after 00:00 UTC to run the daily cycle, so the day's last funding payment and candle are in. */
+  /** Decide every this many hours, this many minutes past the hour, so the hour's funding payment is in. */
+  cycleHours: number
   cycleMinute: number
   tickMs: number
 }
