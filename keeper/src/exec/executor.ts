@@ -15,7 +15,20 @@ export const EXECUTION_DEFAULTS: ExecutionConfig = {
   riskSlippage: 0.01,
   makerFee: 0.00015,
   takerFee: 0.00045,
+  venue: 'direct',
+  // docs.pear.garden/fees/trading-fees: 6 bps of position size on open and on close.
+  pearFee: 0.0006,
+  // The keeper's own 30-minute maker wait, as one chase.
+  pearDeadlineSec: 1800,
+  pearRiskDeadlineSec: 10,
+  pearRepriceBps: 2,
+  pearRepriceCooldownSec: 2,
+  // Three half-hour chases: the hour and a half the direct path gives an entry before crossing.
+  pearMaxExecutions: 3,
 }
+
+/** Fee added to every fill by the venue on top of Hyperliquid's own. */
+export const platformFee = (e: ExecutionConfig) => (e.venue === 'pear' ? e.pearFee : 0)
 
 /** Refusals in a row before an entry is given up (about three minutes with one-minute ticks). */
 const MAX_REJECTS = 3

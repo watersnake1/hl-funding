@@ -1,6 +1,6 @@
 # Plan: run the strategy in a Pear vault
 
-Status: plan only. Pear facts were read from docs.pear.garden on 2026-12-31 and are linked where they are used. It builds on [PEAR_INTEGRATION.md](PEAR_INTEGRATION.md), because a vault trades through the same Pear gateway.
+Status: plan, partly built. The keeper can trade as a Pear vault's trader (`PEAR_VAULT_ADDRESS`), keep a cash reserve (`risk.vaultReserve`) and close risk exits with chase orders, since vaults refuse market orders. Watching redemptions is not built: it waits on Pear's answer about `withdraw-to-evm` below. Pear facts were read from docs.pear.garden on 2026-12-31 and are linked where they are used. It builds on [PEAR_INTEGRATION.md](PEAR_INTEGRATION.md), because a vault trades through the same Pear gateway.
 
 ## Before anything else
 
@@ -45,11 +45,11 @@ From [Vaults](https://docs.pear.garden/vaults) and the [Vault API](https://docs.
 
 On top of the Pear executor in [PEAR_INTEGRATION.md](PEAR_INTEGRATION.md):
 
-- **Account.** Read the vault trading wallet's HyperCore account (its address is on `GET /vaults/{vaultAddress}`) as the keeper's account. Drawdown limits then apply to the capital at work.
+- **Account, built.** Set `HL_ACCOUNT_ADDRESS` to the vault trading wallet's HyperCore address (on `GET /vaults/{vaultAddress}`), and `PEAR_VAULT_ADDRESS` to the vault. Drawdown limits then apply to the capital at work, and orders carry the `pear-vault-address` header.
 - **Deposits and redemptions.** These reach that account as transfers. `applyFlows` in `src/risk/engine.ts` already turns transfers into units, so they do not count as profit or loss.
-- **Cash reserve.** Add `risk.vaultReserve` (default 0.2): leave that share of vault value unused, so redemptions do not force closes. It lowers the size limit in `sizePair` (`src/risk/portfolio.ts`).
-- **Redemptions.** Poll `GET /vaults/{vaultAddress}/withdrawal-requests` each tick. When requests exceed the free cash, close the weakest pair first and log why.
-- **Order types.** Vaults cannot use `/trade/limit`. The keeper uses chase orders for normal trades and market orders for risk exits.
+- **Cash reserve, built.** `risk.vaultReserve` (0 by default; set it to about 0.2 in a vault) leaves that share of equity unused, so redemptions do not force closes. It lowers the size limit in `sizePair` (`src/risk/portfolio.ts`).
+- **Redemptions, not built.** Poll `GET /vaults/{vaultAddress}/withdrawal-requests` each tick. When requests exceed the free cash, close the weakest pair first and log why.
+- **Order types, built.** Pear's own types list `VAULT_LIMIT_UNSUPPORTED` and `VAULT_MARKET_UNSUPPORTED` among its refusals, so a vault trades with chase orders only. As the vault's trader, the keeper closes risk exits with a chase that crosses after `execution.pearRiskDeadlineSec` (10 seconds).
 - **Capacity.** The keeper limits each leg to 1% of a coin's open interest and 0.25% of its daily volume. Set the vault's deposit cap to what five pairs can absorb under those limits. The keeper can report that figure from its rankings.
 - **Agent rotation.** The vault's API wallet approval expires after about 180 days. Call `POST /trade-accounts/vault/{vaultAddress}/refresh` before then. `status` should warn 14 days ahead.
 - **Records.** The keeper's records stay as they are. Pear also publishes the vault's value, positions and activity at public endpoints (`GET /vaults/{vaultAddress}/stats` and others), which the weekly report can compare against.
@@ -64,5 +64,5 @@ Pear's docs give no figures; these are the owner's decisions:
 
 - **Who funds redemptions?** `withdraw-to-evm`, which moves USDC from HyperCore back to the vault contract, is an owner-signed route. An unattended trader cannot call it. Is it automatic when a request queues?
 - **Who can deposit?** The vault page says depositors deposit "in a click", but the wallet section says only the admin multisig can deposit or withdraw.
-- **Can the vault trade with `CHASE_LIMIT`?** If only market orders are allowed, every fill is taker, which is the costlier of the two replay cases in [PEAR_INTEGRATION.md](PEAR_INTEGRATION.md#cost).
+- **Is `CHASE_LIMIT` allowed for vaults?** Pear's types refuse market and limit orders for vaults, which leaves chase. If chase is refused too, a vault cannot be traded at all.
 - What is the minimum leader stake, and the withdrawal period?

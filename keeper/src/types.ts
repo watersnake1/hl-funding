@@ -171,6 +171,8 @@ export interface HeldPair {
   entryOiUsd: Record<string, number>
   equityAtOpen: number
   reason: string
+  /** Pear's id for this basket, when it was opened through Pear. */
+  pearPositionId?: string
 }
 
 export interface PairTarget { long: string; short: string; legNotionalUsd: number }
@@ -263,6 +265,8 @@ export interface RiskConfig {
   oiCollapse: number
   /** Widest bid/ask spread accepted at entry, as a fraction of mid. */
   maxBookSpread: number
+  /** Share of equity never put to work, for a vault's redemptions. 0 outside a vault. */
+  vaultReserve: number
 }
 
 export interface ExecutionConfig {
@@ -279,6 +283,18 @@ export interface ExecutionConfig {
   riskSlippage: number
   makerFee: number
   takerFee: number
+  /** Where orders go: signed here and sent to Hyperliquid, or sent as baskets through Pear Protocol. */
+  venue: 'direct' | 'pear'
+  /** Pear's fee on each open and close, on top of Hyperliquid's (0.06% retail). */
+  pearFee: number
+  /** A Pear chase order rests post-only, follows the touch, and crosses after this many seconds. */
+  pearDeadlineSec: number
+  /** The same for risk exits in a vault, which cannot send market orders. Elsewhere risk exits are market orders. */
+  pearRiskDeadlineSec: number
+  pearRepriceBps: number
+  pearRepriceCooldownSec: number
+  /** Executions tried before an entry is given up and cut back to a matched pair. */
+  pearMaxExecutions: number
 }
 
 export interface KeeperConfig {
@@ -310,6 +326,23 @@ export interface ExecutionPlan {
   phase: 'reduce' | 'increase' | 'unwind'
   working: Record<string, { cloid: Hex; side: Side; px: number; size: number; placedAt: number; attempt: number }>
   attempts: Record<string, number>
+  /** Present when the plan is worked through Pear (exec/pearExecutor.ts) instead of order by order. */
+  pear?: PearWork
+}
+
+export interface PearWork {
+  /** Executions started, so each gets its own idempotency key. */
+  executions: number
+  /** The execution being followed. */
+  executionId?: string
+  /** A request sent without an answer: it may have been carried out. */
+  pending?: { kind: 'open' | 'adjust' | 'close'; key?: string; at: number; body: unknown; positionId?: string }
+  positionId?: string
+  /** Refusals in a row, and when the next try is allowed. */
+  refusals: number
+  retryAt: number
+  /** The entry was given up and the targets cut back to what filled. */
+  unwound?: boolean
 }
 
 export type PlanOutcome =

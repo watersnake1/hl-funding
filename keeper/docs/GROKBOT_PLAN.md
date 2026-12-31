@@ -1,6 +1,6 @@
 # Plan: Grokbot operates the keeper, directly and in a Pear vault
 
-Status: plan. Steps marked **(later)** need the code in [PEAR_INTEGRATION.md](PEAR_INTEGRATION.md) and [PEAR_VAULT.md](PEAR_VAULT.md) first. Everything else works with the keeper as it is.
+Status: plan. Sending orders through Pear is now built, but untested against the live gateway (step 5). Steps marked **(later)** need code that is not built yet: redemption handling for the vault, `status --json` and a wallet-command signer.
 
 ## Roles
 
@@ -78,24 +78,26 @@ npm run keeper -- run
 
 **Check:** `status` shows the account, the key's expiry date and no problems.
 
-### 5. Route through Pear (later; owner's decision)
+### 5. Route through Pear (owner's decision)
 
 Only if the Pear cost result in [PEAR_INTEGRATION.md](PEAR_INTEGRATION.md#cost) is acceptable to the owner.
 
 1. With Grokbot's wallet: approve Pear's builder fee, approve a new agent key, and register the trade account (`POST /trade-accounts`, `isSubaccount: true`).
 2. Sign in to Pear with the wallet and mint a `read_write` API key.
-3. Add `PEAR_API_KEY` and `PEAR_TRADE_ACCOUNT_ID` to `.env`, and set `execution.venue: "pear"`.
-4. Pilot one pair at $15 a leg.
+3. Add `PEAR_API_KEY` and `PEAR_TRADE_ACCOUNT_ID` to `.env`, keep `HL_AGENT_KEY` so risk exits can fall back to the direct path, and set `"execution": { "venue": "pear" }` in `config.json`.
+4. Run `status`: it must show "orders go through Pear Protocol" with no problems.
+5. Pilot one pair at $15 a leg. This is the first time the code meets the real gateway: watch every journal line.
 
-**Check:** the pair opens as one Pear execution, and its fills match on Hyperliquid.
+**Check:** the pair opens as one Pear execution (`sending Pear open`, then `Pear execution ... ended COMPLETED`), and its fills match on Hyperliquid.
 
-### 6. Vault (later; owner's decision)
+### 6. Vault (owner's decision; redemptions later)
 
 1. The owner creates the vault and assigns Grokbot's wallet as trader.
 2. Grokbot signs in to Pear with that wallet and calls `POST /trade-accounts/vault`.
-3. Grokbot starts `hl-keeper-vault` with `PEAR_VAULT_ADDRESS` set.
+3. Grokbot starts `hl-keeper-vault` with `PEAR_VAULT_ADDRESS` set, `HL_ACCOUNT_ADDRESS` set to the vault's trading wallet, and `"risk": { "vaultReserve": 0.2 }` in `config.json`.
+4. Until redemption handling is built, Grokbot checks `GET /vaults/{vaultAddress}/withdrawal-requests` daily and tells the owner of any it sees.
 
-**Check:** `status` shows the vault's trading wallet as the account, with the reserve and redemption checks enabled.
+**Check:** `status` shows the vault's trading wallet as the account and "orders go through Pear Protocol as vault ...", with no problems.
 
 ## Signing
 
@@ -125,7 +127,8 @@ Grokbot also backs up the data folders daily, and copies `journal/HEAD` off the 
 | Change | File | Needed for |
 |---|---|---|
 | `status --json` for machine reading | `src/cli.ts` | Daily checks |
-| Pear checks in `status` | `src/cli.ts`, `src/exchange/pear.ts` | Steps 5 and 6 |
+| Pear checks in `status` | built (`checkPearAccess`) | Steps 5 and 6 |
 | Wallet-command signer | `src/env.ts` | Signing without a key file |
-| Pear executor and vault support | see the other two plans | Steps 5 and 6 |
+| Pear executor, vault trading and reserve | built (`src/exec/pearExecutor.ts`) | Steps 5 and 6 |
+| Vault redemption handling | `src/cycle.ts` | Step 6, unattended |
 | systemd unit | `keeper/deploy/hl-keeper.service` | Steps 4 to 6 |

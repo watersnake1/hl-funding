@@ -18,6 +18,8 @@ import { loadConfig } from './config.ts'
 import { emptyState, Keeper, STATE_VERSION, type KeeperState } from './cycle.ts'
 import { loadEnvFile, loadSettings } from './env.ts'
 import { HyperliquidExchange } from './exchange/hyperliquid.ts'
+import { checkPearAccess, PearRouter } from './exchange/pear.ts'
+import { platformFee } from './exec/executor.ts'
 import { newPaperBook, PaperExchange, type PaperBook } from './exchange/paper.ts'
 import { resume, totalDrawdown } from './risk/engine.ts'
 import { refreshRanking } from './risk/signals.ts'
@@ -54,7 +56,13 @@ async function main() {
   if (paper && o.plan) throw new Error('--paper and --plan do not go together: paper mode never touches a real account')
   const sends = !paper && !o.plan && (command === 'run' || command === 'flatten')
   if (sends && network === 'mainnet' && !o['confirm-mainnet']) throw new Error('this would trade real money on mainnet: add --confirm-mainnet, or use --paper or --plan')
-  if (sends && !settings.agentKey) throw new Error('HL_AGENT_KEY is not set (see keeper/.env.example). Use --paper to run without a key')
+  const viaPear = config.execution.venue === 'pear'
+  if (sends && !viaPear && !settings.agentKey) throw new Error('HL_AGENT_KEY is not set (see keeper/.env.example). Use --paper to run without a key')
+  // Paper mode simulates Pear by charging its fee on every fill; it never calls the gateway.
+  const pear = viaPear && !paper && settings.pearApiKey
+    ? new PearRouter({ apiKey: settings.pearApiKey, tradeAccountId: settings.pearTradeAccountId, vaultAddress: settings.pearVaultAddress, ...(settings.pearGatewayUrl && { baseUrl: settings.pearGatewayUrl }) })
+    : undefined
+  if (viaPear && !paper && !pear && (sends || command === 'status')) throw new Error('execution.venue is "pear": set PEAR_API_KEY and PEAR_TRADE_ACCOUNT_ID (or PEAR_VAULT_ADDRESS) in keeper/.env, or use --paper')
 
   const live = new HyperliquidExchange({
     network, accountAddress: settings.accountAddress, vaultAddress: settings.vaultAddress,
@@ -85,11 +93,18 @@ async function main() {
 
     if (command === 'status') {
       if (!paper) {
-        const a = await live.verifyAccess()
+        const a = await live.verifyAccess({ signerOptional: viaPear })
         console.log(`${network} · trading ${a.trading} · signing with ${a.signer ?? 'no key'}${a.via ? ` (${a.via})` : ''}${a.mode ? ` · ${a.mode} account` : ''}${a.equity !== undefined ? ` · equity $${a.equity.toFixed(2)}` : ''}${a.expiresAt ? ` · key valid until ${dayKey(a.expiresAt)}` : ''}`)
         for (const p of a.problems) console.log(`  problem: ${p}`)
         for (const w of a.warnings) console.log(`  warning: ${w}`)
         if (!a.ok) process.exitCode = 1
+        if (pear) {
+          const c = await checkPearAccess({ pear, account: live.address, tradeAccountId: settings.pearTradeAccountId, maxBuilderFee: (u, b) => live.maxBuilderFee(u, b) })
+          console.log(`orders go through Pear Protocol${pear.vault ? ` as vault ${pear.vault}` : `, trade account ${settings.pearTradeAccountId}`} (fee ${pct(config.execution.pearFee)} per open and close)`)
+          for (const p of c.problems) console.log(`  problem: ${p}`)
+          for (const w of c.warnings) console.log(`  warning: ${w}`)
+          if (c.problems.length) process.exitCode = 1
+        }
       }
       const { risk } = config
       console.log(`limits: intraday ${pct(risk.intradayDrawdown)}, daily ${pct(risk.dailyDrawdown)}, total ${pct(risk.totalDrawdown)}, ${risk.maxGrossLeverage}x gross over up to ${config.strategy.maxPairs} pairs, open interest from $${risk.minOiUsd.toLocaleString('en-US')}`)
@@ -101,9 +116,14 @@ async function main() {
 
     // ── commands that take the lock ──
     if (!paper && command !== 'resume') {
-      const a = await live.verifyAccess()
+      const a = await live.verifyAccess({ signerOptional: viaPear })
       for (const w of a.warnings) console.warn(`warning: ${w}`)
       if (!a.ok) throw new Error(`cannot trade this account: ${a.problems.join('; ')}`)
+      if (pear && !o.plan) {
+        const c = await checkPearAccess({ pear, account: live.address, tradeAccountId: settings.pearTradeAccountId, maxBuilderFee: (u, b) => live.maxBuilderFee(u, b) })
+        for (const w of c.warnings) console.warn(`warning: ${w}`)
+        if (c.problems.length) throw new Error(`cannot trade through Pear: ${c.problems.join('; ')}`)
+      }
     }
     // A plan run keeps its own records, so it cannot mark today's real cycle as done.
     const audit = new AuditLog(o.plan ? { ...target, dataDir: join(dataDir, 'plan') } : target)
@@ -127,7 +147,7 @@ async function main() {
         if (!(capital >= 100)) throw new Error('--capital must be at least 100')
         ex = new PaperExchange({
           market: live, network, book: audit.loadState<PaperBook>(1, 'paper.json') ?? newPaperBook(capital),
-          makerFee: config.execution.makerFee, takerFee: config.execution.takerFee, onChange: (b) => audit.saveState(b, 'paper.json'),
+          makerFee: config.execution.makerFee + platformFee(config.execution), takerFee: config.execution.takerFee + platformFee(config.execution), onChange: (b) => audit.saveState(b, 'paper.json'),
         })
       }
 
@@ -136,8 +156,8 @@ async function main() {
         log(e)
         console.log(`${stamp()} ${e.kind.padEnd(10)} ${e.reason}`)
       }
-      const keeper = new Keeper({ ex, config, state, audit, save: (s) => { if (!o.plan) audit.saveState(s) }, planOnly: o.plan })
-      const mode = paper ? 'paper' : o.plan ? 'plan only, nothing is sent' : 'LIVE'
+      const keeper = new Keeper({ ex, config, state, audit, save: (s) => { if (!o.plan) audit.saveState(s) }, planOnly: o.plan, ...(pear && { pear }) })
+      const mode = paper ? `paper${viaPear ? `, with Pear's ${pct(config.execution.pearFee)} fee` : ''}` : o.plan ? 'plan only, nothing is sent' : `LIVE${pear ? ', orders through Pear' : ''}`
       audit.log({ at: now, kind: 'start', reason: `${command} on ${network} (${mode})${paper ? '' : ` for ${live.address}`}, records in ${audit.dir}`, data: { config } })
 
       const stop = new AbortController()

@@ -534,6 +534,11 @@ export class HyperliquidExchange implements Exchange {
     }
   }
 
+  /** The largest builder fee `user` has approved for `builder`, in tenths of a basis point (60 = 0.06%). */
+  async maxBuilderFee(user: Hex, builder: Hex): Promise<number> {
+    return this.#read(20, () => this.#info.maxBuilderFee({ user, builder }))
+  }
+
   async setLeverage(coin: string, leverage: number): Promise<void> {
     const client = this.#client()
     const { id } = await this.#asset(coin)
@@ -547,7 +552,8 @@ export class HyperliquidExchange implements Exchange {
   // ── access check ──
 
   /** Whether the configured key may trade the configured account, until when, and in which mode. Sends nothing signed. */
-  async verifyAccess(): Promise<AccessReport> {
+  /** `signerOptional`: orders go through Pear, so the keeper's own key only serves as a fallback for risk exits. */
+  async verifyAccess(o: { signerOptional?: boolean } = {}): Promise<AccessReport> {
     const problems: string[] = []
     const warnings: string[] = []
     const out: AccessReport = { ok: false, network: this.network, signer: this.signer, trading: this.address, problems, warnings }
@@ -561,7 +567,7 @@ export class HyperliquidExchange implements Exchange {
     if (accountRole.role === 'missing') problems.push(`account ${account} does not exist on ${this.network}: deposit USDC there first`)
     if (accountRole.role === 'agent') problems.push(`${account} is an API wallet of ${accountRole.data.user}, not an account: set HL_ACCOUNT_ADDRESS=${accountRole.data.user}`)
 
-    if (!this.signer) problems.push('HL_AGENT_KEY is not set: the account can be read but not traded')
+    if (!this.signer) (o.signerOptional ? warnings : problems).push(o.signerOptional ? 'HL_AGENT_KEY is not set: if Pear refuses a risk exit, the keeper cannot close the pair itself' : 'HL_AGENT_KEY is not set: the account can be read but not traded')
     else if (this.signer === account) {
       out.via = 'account key'
       warnings.push('the key is the account itself, so it can also withdraw: an approved API wallet is safer')

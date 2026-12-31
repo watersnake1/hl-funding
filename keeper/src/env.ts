@@ -11,6 +11,12 @@ import type { Hex, Network } from './types.ts'
  *   HL_ACCOUNT_ADDRESS  the master account the agent trades for; omitted, the key's own address is the account
  *   HL_VAULT_ADDRESS    optional subaccount or vault to trade instead of the master account
  *   KEEPER_DATA_DIR     where state and the audit log go (default keeper/data)
+ *
+ * With execution.venue "pear" (docs/PEAR_INTEGRATION.md):
+ *   PEAR_API_KEY            a read_write key from Pear: sends orders for the account below
+ *   PEAR_TRADE_ACCOUNT_ID   the Pear trade account linked to HL_ACCOUNT_ADDRESS (or HL_VAULT_ADDRESS)
+ *   PEAR_VAULT_ADDRESS      trade as this Pear vault instead; HL_ACCOUNT_ADDRESS is then its trading wallet
+ *   PEAR_GATEWAY_URL        optional, default https://pro-gateway.pearprotocol.io
  */
 export interface Settings {
   network: Network
@@ -19,6 +25,11 @@ export interface Settings {
   accountAddress?: Hex
   vaultAddress?: Hex
   dataDir: string
+  /** Not enumerable, like agentKey. */
+  readonly pearApiKey?: string
+  pearTradeAccountId?: string
+  pearVaultAddress?: Hex
+  pearGatewayUrl?: string
 }
 
 const KEEPER_DIR = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -57,7 +68,13 @@ export function loadSettings(override: { network?: string } = {}, env: Env = pro
     accountAddress: address(env, 'HL_ACCOUNT_ADDRESS'),
     vaultAddress: address(env, 'HL_VAULT_ADDRESS'),
     dataDir: resolve(get(env, 'KEEPER_DATA_DIR') ?? join(KEEPER_DIR, 'data')),
+    pearTradeAccountId: get(env, 'PEAR_TRADE_ACCOUNT_ID'),
+    pearVaultAddress: address(env, 'PEAR_VAULT_ADDRESS'),
+    pearGatewayUrl: get(env, 'PEAR_GATEWAY_URL'),
   }
+  const pearKey = get(env, 'PEAR_API_KEY')
+  if (pearKey !== undefined) Object.defineProperty(settings, 'pearApiKey', { value: pearKey, enumerable: false })
+  if (settings.pearGatewayUrl && !/^https:\/\//.test(settings.pearGatewayUrl)) throw new Error('PEAR_GATEWAY_URL must start with https://')
   if (raw !== undefined) Object.defineProperty(settings, 'agentKey', { value: `0x${raw.replace(/^0x/, '')}`, enumerable: false })
   return settings
 }
