@@ -1,0 +1,23 @@
+{
+  "name": "hl-funding-keeper",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Trades the best Hyperliquid funding pair from a local wallet, with risk limits and an on-disk audit log.",
+  "engines": { "node": ">=22.12.0" },
+  "scripts": {
+    "keeper": "tsx src/cli.ts",
+    "replay": "tsx src/risk/replay.ts",
+    "test": "tsx --test test/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@nktkas/hyperliquid": "0.33.3",
+    "viem": "^2.58.14"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.23.16",
+    "typescript": "^5.5.3"
+  }
+}
