@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { EXECUTION_DEFAULTS } from '../src/exec/executor.ts'
 import { riskDefaults, strategyDefaults } from '../src/risk/config.ts'
 import { initRiskState, markToMarket } from '../src/risk/engine.ts'
 import { decide as decideCycle, entryBookCheck, sizePair, switchingCost } from '../src/risk/portfolio.ts'
@@ -9,7 +10,7 @@ import type { AccountState, AssetSnapshot, Book, ExecutionConfig, HeldPair, Pair
 const NOW = Date.UTC(2026, 5, 10, 0, 10)
 /** One pair at a time, so sizes are round numbers; several pairs are tested on their own below. */
 const strategy = { ...strategyDefaults('mainnet'), maxPairs: 1 }, risk = riskDefaults('mainnet')
-const execution: ExecutionConfig = { repriceMs: 1_800_000, riskRepriceMs: 60_000, passiveAttempts: 3, maxEntryAttempts: 5, crossSlippage: 0.002, riskSlippage: 0.01, makerFee: 0.00015, takerFee: 0.00045 }
+const execution: ExecutionConfig = { ...EXECUTION_DEFAULTS, repriceMs: 1_800_000, riskRepriceMs: 60_000, passiveAttempts: 3, maxEntryAttempts: 5, crossSlippage: 0.002, riskSlippage: 0.01, makerFee: 0.00015, takerFee: 0.00045 }
 const near = (a: number, b: number) => assert.ok(Math.abs(a - b) < 1e-6, `${a} is not ${b}`)
 const fresh = initRiskState(10_000, NOW)
 const down = (x: number): RiskState => markToMarket({ ...fresh, highWater: 1 / (1 - x) }, 10_000, NOW)

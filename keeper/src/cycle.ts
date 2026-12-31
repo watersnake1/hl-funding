@@ -8,13 +8,15 @@
  */
 import type { AuditLog } from './audit.ts'
 import { cancelPlan, createPlan, tickPlan } from './exec/executor.ts'
+import { cancelPearPlan, PEAR_STUCK, tickPearPlan, withPear } from './exec/pearExecutor.ts'
+import type { PearRouter } from './exchange/pear.ts'
 import { roundSize } from './exchange/hyperliquid.ts'
 import { applyFlows, applyVerdict, assessRisk, initRiskState, markPairs, markToMarket, startNewCycle, suspectReading, usableEquity } from './risk/engine.ts'
 import { CachedHistory } from './risk/history.ts'
 import { decide, entryBookCheck } from './risk/portfolio.ts'
 import { refreshRanking } from './risk/signals.ts'
 import { dayKey, HOUR } from './types.ts'
-import type { AccountState, AssetSnapshot, AuditEvent, CycleDecision, Exchange, ExecutionPlan, HeldPair, KeeperConfig, PairCandidate, PairTarget, Ranking, RiskState, RiskVerdict, Transfer } from './types.ts'
+import type { AccountState, AssetSnapshot, AuditEvent, CycleDecision, Exchange, ExecutionPlan, PlanOutcome as ExecutionOutcome, HeldPair, KeeperConfig, PairCandidate, PairTarget, Ranking, RiskState, RiskVerdict, Transfer } from './types.ts'
 
 type FreshRanking = Awaited<ReturnType<typeof refreshRanking>>
 type Urgency = ExecutionPlan['urgency']
@@ -61,6 +63,8 @@ export interface KeeperDeps {
   now?: () => number
   /** Decide and log, but send nothing. */
   planOnly?: boolean
+  /** Pear's gateway, when execution.venue is "pear". Orders then go out as baskets through it. */
+  pear?: PearRouter
 }
 
 /** Re-read this far back each time, since fills and transfers can be listed late. Duplicates are dropped by id. */
@@ -190,7 +194,8 @@ export class Keeper {
   async stop(): Promise<void> {
     for (const slot of this.s.slots) {
       if (!slot.plan || this.d.planOnly) continue
-      const r = await cancelPlan(this.hooks(slot, slot.plan, this.now(), 'keeper stopping'))
+      const hooks = this.hooks(slot, slot.plan, this.now(), 'keeper stopping')
+      const r = slot.plan.pear && this.d.pear ? await cancelPearPlan({ ...hooks, pear: this.d.pear, positionId: slot.pair.pearPositionId }) : await cancelPlan(hooks)
       slot.plan = r.plan
       if (!r.clear) this.log('warn', `stopped before the exchange confirmed that every order of ${label(slot.pair)} is cancelled: check open orders`, undefined, slot)
     }
@@ -253,6 +258,17 @@ export class Keeper {
     if (verdict.close.some((c) => c.reason === 'intraday_drawdown')) for (const { pair } of s.slots) pair.pnlAtDayHigh = pair.pnl
   }
 
+  /** A new plan, marked to go through Pear when that is the venue. */
+  private newPlan(o: Parameters<typeof createPlan>[0]): ExecutionPlan {
+    const plan = createPlan(o)
+    return this.d.config.execution.venue === 'pear' && this.d.pear ? withPear(plan) : plan
+  }
+
+  /** Whether the account can still be traded directly, for a risk exit Pear will not carry out. */
+  private get canSignDirect(): boolean {
+    return this.d.ex.kind === 'paper' || Boolean((this.d.ex as { signer?: string }).signer)
+  }
+
   private hooks(slot: Slot, plan: ExecutionPlan, now: number, reason?: string) {
     return {
       ex: this.d.ex, plan, now, reason,
@@ -272,12 +288,15 @@ export class Keeper {
         return
       }
       if (slot.plan) {
-        const r = await cancelPlan(this.hooks(slot, slot.plan, now, `making way for a close: ${slot.exit.reason}`))
+        const reason = `making way for a close: ${slot.exit.reason}`
+        const r = slot.plan.pear && this.d.pear
+          ? await cancelPearPlan({ ...this.hooks(slot, slot.plan, now, reason), pear: this.d.pear, positionId: pair.pearPositionId })
+          : await cancelPlan(this.hooks(slot, slot.plan, now, reason))
         slot.plan = r.plan
         this.save()
         if (!r.clear) return
       }
-      slot.plan = createPlan({ pairId: pair.id, reason: slot.exit.reason, urgency: slot.exit.urgency, targets: { [pair.long]: 0, [pair.short]: 0 }, now })
+      slot.plan = this.newPlan({ pairId: pair.id, reason: slot.exit.reason, urgency: slot.exit.urgency, targets: { [pair.long]: 0, [pair.short]: 0 }, now })
       slot.purpose = 'close'
       slot.exit = null
       this.log('plan', `closing ${label(pair)}: ${slot.plan.reason}`, { urgency: slot.plan.urgency }, slot)
@@ -285,7 +304,7 @@ export class Keeper {
     }
     if (!slot.plan || this.d.planOnly) return
 
-    const { plan, outcome } = await tickPlan({ ...this.hooks(slot, slot.plan, now), config: this.d.config.execution })
+    const { plan, outcome } = await this.advance(slot, now)
     slot.plan = plan
     this.save()
     if (outcome === 'working') return
@@ -303,6 +322,28 @@ export class Keeper {
     // Positions changed under our own hand: compare the next reading with a fresh one.
     this.previous = null
     this.save()
+  }
+
+  /** One step of the slot's plan, through Pear or order by order. */
+  private async advance(slot: Slot, now: number): Promise<{ plan: ExecutionPlan; outcome: ExecutionOutcome }> {
+    const plan = slot.plan!
+    if (!plan.pear) return tickPlan({ ...this.hooks(slot, plan, now), config: this.d.config.execution })
+    if (!this.d.pear) {
+      this.log('error', `${label(slot.pair)}: this plan was started through Pear, but no Pear gateway is configured (PEAR_API_KEY). Nothing is sent.`, undefined, slot)
+      return { plan, outcome: 'working' }
+    }
+    const r = await tickPearPlan({ ...this.hooks(slot, plan, now), config: this.d.config.execution, pear: this.d.pear, positionId: slot.pair.pearPositionId })
+    if (r.positionId && r.positionId !== slot.pair.pearPositionId) slot.pair.pearPositionId = r.positionId
+    // A risk exit must not wait on Pear: after repeated refusals, work it order by order with the keeper's own key.
+    if (r.outcome === 'working' && plan.urgency === 'risk' && r.refusals >= PEAR_STUCK && !r.plan.pear?.executionId && !r.plan.pear?.pending) {
+      if (this.canSignDirect) {
+        this.log('risk', `${label(slot.pair)}: Pear refused the risk exit ${r.refusals} times in a row; closing it directly instead`, { refusals: r.refusals }, slot)
+        const { pear: _, ...direct } = r.plan
+        return { plan: direct, outcome: 'working' }
+      }
+      this.log('error', `${label(slot.pair)}: Pear refused the risk exit ${r.refusals} times, and there is no HL_AGENT_KEY to close it directly. Close it by hand.`, { refusals: r.refusals }, slot)
+    }
+    return { plan: r.plan, outcome: r.outcome }
   }
 
   /** Whose fill or payment this is when no order of ours says so. No coin is ever in two pairs. */
@@ -365,7 +406,7 @@ export class Keeper {
     for (const c of decision.close) this.leave(s.slots.find((x) => x.pair.id === c.id)!, c.reason, 'normal')
     for (const r of decision.resize) {
       const slot = s.slots.find((x) => x.pair.id === r.id)!
-      slot.plan = createPlan({ pairId: r.id, reason: r.reason, urgency: 'normal', targets: this.legs(r.target, snapshots), now })
+      slot.plan = this.newPlan({ pairId: r.id, reason: r.reason, urgency: 'normal', targets: this.legs(r.target, snapshots), now })
       slot.purpose = 'resize'
       this.log('plan', `${label(slot.pair)}: ${r.reason}`, undefined, slot)
     }
@@ -427,13 +468,18 @@ export class Keeper {
     const { ex, config } = this.d
     const sizes = this.legs(target, snapshots)
     const asset = (coin: string) => snapshots.find((x) => x.coin === coin)!
-    for (const coin of [c.long, c.short]) await ex.setLeverage(coin, Math.min(config.risk.exchangeLeverage, asset(coin).maxLeverage))
+    for (const coin of [c.long, c.short]) {
+      const leverage = Math.min(config.risk.exchangeLeverage, asset(coin).maxLeverage)
+      // Through Pear, Pear's own record of the account's leverage must agree, or it may resize the order.
+      if (config.execution.venue === 'pear' && this.d.pear) await this.d.pear.setLeverage(coin, leverage)
+      else await ex.setLeverage(coin, leverage)
+    }
     const id = `${new Date(now).toISOString().slice(0, 16).replace(':', '')}-${c.long}-${c.short}`
     const pair: HeldPair = {
       id, long: c.long, short: c.short, openedAt: now, sizes, pnl: 0, pnlAtDayHigh: 0,
       entryOiUsd: { [c.long]: asset(c.long).oiUsd, [c.short]: asset(c.short).oiUsd }, equityAtOpen: account.equity, reason,
     }
-    const slot: Slot = { pair, plan: createPlan({ pairId: id, reason, urgency: 'normal', targets: sizes, now }), purpose: 'open', exit: null }
+    const slot: Slot = { pair, plan: this.newPlan({ pairId: id, reason, urgency: 'normal', targets: sizes, now }), purpose: 'open', exit: null }
     this.s.slots.push(slot)
     this.log('plan', `opening ${label(c)} at ${usd(target.legNotionalUsd)} a leg: ${pct(c.expectedApy)} expected APY`, { sizes, candidate: c, reason }, slot)
     this.save()

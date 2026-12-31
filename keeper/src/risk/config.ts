@@ -43,6 +43,7 @@ export function riskDefaults(network: Network): RiskConfig {
     maxShareOfVolume: 0.0025, // $5,000 a leg at the volume floor: under 4 minutes of trading
     oiCollapse: 0.4, // swings of 20-30% are ordinary; 40% means others are leaving or being liquidated
     maxBookSpread: 0.001, // 0.1%: four fills at half of this cost 0.2% of a leg, about 8 days of funding at the 9% floor
+    vaultReserve: 0, // set to about 0.2 in a vault, as Pear's own vault keeps 20% in stablecoins
   }
   if (network === 'mainnet') return mainnet
   return {
@@ -73,6 +74,7 @@ export function validateRiskConfig(r: RiskConfig): void {
   within('maxShareOfVolume', 0, 0.25)
   within('oiCollapse', 0, 0.95)
   within('maxBookSpread', 0, 0.1)
+  if (!(r.vaultReserve >= 0 && r.vaultReserve <= 0.9)) bad.push(`vaultReserve must be from 0 to 0.9, got ${r.vaultReserve}`)
   // The fall from the day's high is never smaller than the fall from its open, so at or above the daily limit it could never act first.
   if (!(r.intradayDrawdown < r.dailyDrawdown)) bad.push('intradayDrawdown must be below dailyDrawdown')
   if (!(r.dailyDrawdown < r.totalDrawdown)) bad.push('dailyDrawdown must be below totalDrawdown')

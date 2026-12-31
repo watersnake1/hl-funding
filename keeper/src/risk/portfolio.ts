@@ -1,4 +1,5 @@
 /** What to hold and how much. Pure functions: nothing here talks to the exchange. */
+import { platformFee } from '../exec/executor.ts'
 import type {
   AccountState, AssetSnapshot, Book, ExecutionConfig, CycleDecision, HeldPair, PairCandidate, Ranking, RiskConfig, RiskState, StrategyConfig,
 } from '../types.ts'
@@ -32,7 +33,7 @@ export function sizePair(input: {
   const smallest = (key: 'oiUsd' | 'dayVolumeUsd') => Math.min(...legs.map((s) => s?.[key] ?? 0))
   const vol = Math.max(candidate.spreadVol, MIN_SPREAD_VOL)
   const caps: [SizeLimit, number][] = [
-    ['gross_leverage', (equity * risk.maxGrossLeverage) / 2 / maxPairs],
+    ['gross_leverage', (equity * (1 - risk.vaultReserve) * risk.maxGrossLeverage) / 2 / maxPairs],
     ['spread_volatility', (equity * risk.dailyDrawdown) / (risk.volStressSigmas * vol * Math.sqrt(maxPairs))],
     ['open_interest', risk.maxShareOfOi * smallest('oiUsd')],
     ['volume', risk.maxShareOfVolume * smallest('dayVolumeUsd')],
@@ -47,7 +48,7 @@ export function sizePair(input: {
 }
 
 /** Expected cost of one fill as a fraction of notional: orders start as maker, but assume half end up crossing the widest spread allowed. */
-const fillCost = (risk: RiskConfig, execution: ExecutionConfig) => (execution.makerFee + execution.takerFee + risk.maxBookSpread / 2) / 2
+const fillCost = (risk: RiskConfig, execution: ExecutionConfig) => (execution.makerFee + execution.takerFee + risk.maxBookSpread / 2) / 2 + platformFee(execution)
 
 /** A rotation closes both old legs and opens both new ones, even when a coin is shared. */
 export function switchingCost(heldLegUsd: number, newLegUsd: number, risk: RiskConfig, execution: ExecutionConfig): number {

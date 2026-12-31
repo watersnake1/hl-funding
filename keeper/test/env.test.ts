@@ -45,3 +45,12 @@ test('warns when the env file is readable by others', () => {
   chmodSync(path, 0o600)
   assert.deepEqual(loadEnvFile(path), [])
 })
+
+test('the Pear API key is kept out of logs like the agent key, and the gateway must be https', () => {
+  const s = loadSettings({}, { PEAR_API_KEY: 'pk_secret', PEAR_TRADE_ACCOUNT_ID: 'ta1', PEAR_VAULT_ADDRESS: '0x' + 'ab'.repeat(20) })
+  assert.equal(s.pearApiKey, 'pk_secret')
+  assert.equal(s.pearTradeAccountId, 'ta1')
+  assert.ok(!JSON.stringify(s).includes('pk_secret') && !Object.keys(s).includes('pearApiKey'))
+  assert.throws(() => loadSettings({}, { PEAR_GATEWAY_URL: 'http://pro-gateway.pearprotocol.io' }), /must start with https/)
+  assert.throws(() => loadSettings({}, { PEAR_VAULT_ADDRESS: 'not-an-address' }), /0x address/)
+})

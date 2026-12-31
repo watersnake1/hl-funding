@@ -127,13 +127,16 @@ Each journal line contains the hash of the line before, so `verify` detects edit
 - Stops can slip: prices can jump past a limit between checks.
 - Open interest rules could not be replayed: Hyperliquid has no history for it.
 
+## Orders through Pear Protocol
+
+With `"execution": { "venue": "pear" }` in `config.json`, and `PEAR_API_KEY` and `PEAR_TRADE_ACCOUNT_ID` in `.env`, each pair is opened, resized and closed as one basket through [Pear Protocol](https://docs.pear.garden) instead of order by order. Balances, positions and the risk limits still read Hyperliquid directly. Pear adds 0.06% per open and close.
+
+**This path has not been run against the live gateway**: Pear has no testnet. It is tested against a fake gateway. Pilot it with one small pair. Details, costs and the setup steps are in [docs/PEAR_INTEGRATION.md](docs/PEAR_INTEGRATION.md).
+
 ## Plans
 
-Not built yet:
-
-- [docs/PEAR_INTEGRATION.md](docs/PEAR_INTEGRATION.md): sending orders through Pear Protocol, and what it costs
-- [docs/PEAR_VAULT.md](docs/PEAR_VAULT.md): running the strategy in a Pear vault
-- [docs/GROKBOT_PLAN.md](docs/GROKBOT_PLAN.md): how Grokbot operates both
+- [docs/PEAR_VAULT.md](docs/PEAR_VAULT.md): running the strategy in a Pear vault. Trading as the vault and its cash reserve are built; redemption handling is not
+- [docs/GROKBOT_PLAN.md](docs/GROKBOT_PLAN.md): how Grokbot operates the keeper, directly and in the vault
 
 ## Code
 
@@ -142,5 +145,6 @@ Not built yet:
 | `src/cycle.ts` | The control loop |
 | `src/risk/` | Ranking, sizing, rotation and limits, as pure functions |
 | `src/exec/executor.ts` | Works limit orders; resumes safely after a crash |
-| `src/exchange/` | Hyperliquid through [`@nktkas/hyperliquid`](https://github.com/nktkas/hyperliquid), and the paper account |
+| `src/exec/pearExecutor.ts` | Works the same plans as Pear baskets |
+| `src/exchange/` | Hyperliquid through [`@nktkas/hyperliquid`](https://github.com/nktkas/hyperliquid), Pear's gateway, and the paper account |
 | `src/audit.ts` | Records and the single-process lock |

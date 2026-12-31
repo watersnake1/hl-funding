@@ -9,6 +9,8 @@ import { loadConfig } from '../src/config.ts'
 import { emptyState, Keeper, type KeeperState } from '../src/cycle.ts'
 import { newPaperBook, PaperExchange, type PaperBook } from '../src/exchange/paper.ts'
 import { resume } from '../src/risk/engine.ts'
+import { PearError, type PearRouter } from '../src/exchange/pear.ts'
+import { FakePear } from './fakePear.ts'
 import { DAY, HOUR, type AssetSnapshot, type AuditEvent, type Book, type Candle, type FundingPoint, type LimitOrder, type MarketData } from '../src/types.ts'
 
 const T0 = Date.UTC(2026, 11, 1, 0, 3)
@@ -68,14 +70,14 @@ function setup(t: { after: (f: () => void) => void }, maxPairs = 2) {
   t.after(() => { audit.close(); rmSync(dir, { recursive: true }) })
   const placed: LimitOrder[] = []
   const world = {
-    market, config, audit, placed, dir: audit.dir, saved: null as KeeperState | null, book: newPaperBook(10_000) as PaperBook, ex: null as unknown as PaperExchange, keeper: null as unknown as Keeper,
+    market, config, audit, placed, dir: audit.dir, saved: null as KeeperState | null, book: newPaperBook(10_000) as PaperBook, ex: null as unknown as PaperExchange, keeper: null as unknown as Keeper, pear: undefined as FakePear | undefined,
     /** A new process: only what was saved survives. */
     restart(state?: KeeperState) {
       world.book = structuredClone(world.book)
       world.ex = new PaperExchange({ market, book: world.book, now: () => market.now })
       const place = world.ex.place.bind(world.ex)
       world.ex.place = (o) => { placed.push(...o); return place(o) }
-      world.keeper = new Keeper({ ex: world.ex, config, state: state ?? structuredClone(world.saved!), audit, save: (s) => { world.saved = structuredClone(s) }, now: () => market.now })
+      world.keeper = new Keeper({ ex: world.ex, config, state: state ?? structuredClone(world.saved!), audit, save: (s) => { world.saved = structuredClone(s) }, now: () => market.now, ...(world.pear && { pear: world.pear as unknown as PearRouter }) })
     },
     async run(minutes: number) {
       for (let i = 0; i < minutes; i++) {
@@ -326,4 +328,27 @@ test('flatten --now crosses at once', async (t) => {
   w.keeper.closeAll('closed by hand', 'risk')
   await w.run(2)
   assert.deepEqual(await positions(w), {})
+})
+
+test('through Pear: each pair opens as one basket, and a risk exit Pear keeps refusing is closed directly', async (t) => {
+  const w = setup(t, 1)
+  w.config.execution.venue = 'pear'
+  w.pear = new FakePear({ now: () => w.market.now, paper: () => w.ex, price: (coin) => w.market.px(coin) })
+  w.restart(emptyState(w.market.now))
+  await w.run(20)
+  assert.deepEqual(held(w), ['AAA/BBB'])
+  assert.ok(idle(w))
+  assert.deepEqual(w.pear.calls.map((c) => c.kind), ['OPEN'])
+  assert.equal(slot(w, 'AAA').pair.pearPositionId, 'p1', 'the basket id is kept on the pair')
+  const p = await positions(w)
+  assert.ok(Math.abs(p.AAA! * 100 - 5000) < 50 && Math.abs(p.BBB! * 50 + 5000) < 50, `1x over one pair is $5,000 a leg: ${JSON.stringify(p)}`)
+
+  w.pear.closeRefusal = new PearError('Pear refused POST /trade/p1/close (503 VENUE_DOWN)', 503, 'VENUE_DOWN')
+  await w.skipTo(nextDay(w) + HOUR)
+  lose(w, 'AAA', 0.085)
+  await w.run(15)
+  assert.deepEqual(await positions(w), {}, 'closed with the keeper\'s own orders')
+  assert.equal(w.state().risk!.mode, 'cash')
+  assert.ok(w.events('risk').some((e) => /Pear refused the risk exit 3 times in a row; closing it directly instead/.test(e.reason)))
+  assert.ok(w.events('warn').filter((e) => /Pear refused the risk exit/.test(e.reason)).length >= 3)
 })
