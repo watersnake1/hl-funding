@@ -116,6 +116,8 @@ interface Scenario {
   /** Hours between decisions. */
   every?: number
   passive?: number
+  /** Extra fee on every fill, such as Pear's 0.06% on open and close. Also counted in the rotation hurdle. */
+  platformFee?: number
   strategy: StrategyConfig
   risk: RiskConfig
   /** Check each hour at the long's low with the short's high, which overstates losses because the legs move together. */
@@ -170,6 +172,8 @@ interface Open {
 function run(coins: Map<string, Coin>, s: Scenario): Result {
   const { strategy, risk } = s
   const every = s.every ?? 1, passive = s.passive ?? EXECUTION.passiveAttempts
+  const fee = s.platformFee ?? 0
+  const execution: ExecutionConfig = { ...EXECUTION, makerFee: EXECUTION.makerFee + fee, takerFee: EXECUTION.takerFee + fee }
   const snapshot = (c: Coin, h: number): AssetSnapshot | null => {
     const mark = c.px[h]!
     const yesterday = c.byDay[Math.floor(h / 24) - 1]
@@ -212,7 +216,7 @@ function run(coins: Map<string, Coin>, s: Scenario): Result {
       const reached = delta > 0 ? c.low[h]! <= px * (1 - THROUGH) : c.high[h]! >= px * (1 + THROUGH)
       if (!crossing && !reached) continue
       const usd = Math.abs(delta) * px
-      const cost = usd * (crossing ? EXECUTION.takerFee + SLIPPAGE + (o.urgent ? RISK_SLIPPAGE : 0) : EXECUTION.makerFee)
+      const cost = usd * (crossing ? execution.takerFee + SLIPPAGE + (o.urgent ? RISK_SLIPPAGE : 0) : execution.makerFee)
       tradedUsd += usd
       if (!crossing) makerUsd += usd
       equity -= cost; r.costs += cost; o.costs += cost
@@ -262,7 +266,7 @@ function run(coins: Map<string, Coin>, s: Scenario): Result {
         }))
         const d = decide({
           ranking: { at: now, pairs: rank.pairs, excluded: [], universe: rank.universe, oiUsd: {} }, held: idle.map((o) => o.pair), heldNow, busy: book.filter((o) => !idle.includes(o)).map((o) => o.pair),
-          barred: barred.map((b) => b.coin), account: accountAt(h), snapshots, riskState: state, strategy, risk, execution: EXECUTION,
+          barred: barred.map((b) => b.coin), account: accountAt(h), snapshots, riskState: state, strategy, risk, execution,
         })
         const find = (id: string) => book.find((o) => o.pair.id === id)!
         const sizes = (t: PairTarget) => ({ [t.long]: t.legNotionalUsd / coins.get(t.long)!.px[h]!, [t.short]: -t.legNotionalUsd / coins.get(t.short)!.px[h]! })
@@ -366,6 +370,9 @@ function main() {
     ...[0.5, 2].map((x) => vary(`leverage ${x}x`, { risk: { maxGrossLeverage: x } })),
     vary('no intraday or total limit', { risk: { intradayDrawdown: 9, totalDrawdown: 9, deriskDrawdown: 9 } }),
     vary('resumed 7 days after a halt', { resumeAfterDays: 7 }),
+    // Pear Protocol charges 0.06% of position size on open and on close (docs.pear.garden/fees/trading-fees).
+    vary('via Pear, chase limit', { platformFee: 0.0006 }),
+    vary('via Pear, all taker', { platformFee: 0.0006, passive: 0 }),
   ].filter((s) => s.name.includes(only))
   const p = (x: number) => `${(x * 100).toFixed(1)}%`.padStart(8)
   const n = (x: number) => String(x).padStart(6)

@@ -3,3 +3,7 @@ dist/
 .env
 .env.local
 keeper/data/
+__pycache__/
+backtest/data/*
+!backtest/data/window.json
+!backtest/data/orderbook_impact_*.txt

@@ -1,0 +1,4 @@
+trade,entry,exit,days,long,short,signal_apy_30d,signal_apy_24h,correlation,score,equity_in,leg_notional,long_entry,long_exit,short_entry,short_exit,long_move_pct,short_move_pct,funding_usd,price_usd,fees_usd,net_usd,worst_intraday_pct,exit_reason
+1,2026-10-02,2026-10-04,2,MINA,APEX,15.5,12.3,0.209,0.361,10000.0,10000.0,0.15125,0.16293,0.25066,0.23474,7.72,-6.35,33.23,1407.35,18.06,1422.53,-2.83,apy<9%
+2,2026-10-04,2026-10-05,1,ACE,HMSTR,32.2,13.1,0.255,0.784,11431.59,11431.59,0.1829,0.1887,0.000172,0.000173,3.17,0.58,15.85,296.05,15.49,296.4,-2.24,apy<9%
+3,2026-10-05,2026-10-07,2,ACE,GRIFFAIN,27.0,19.5,0.086,0.769,11724.14,11724.14,0.1887,0.1959,0.017417,0.02567,3.82,47.38,73.6,-11787.25,5.28,-11718.93,-62.33,liquidated

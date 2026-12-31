@@ -1,0 +1,12 @@
+HEMI $5k: buy 25 sell 25 bp | $10k: buy 46 sell 49 bp | $20k: buy 130 sell inf bp |
+CASHCAT $5k: buy 15 sell 10 bp | $10k: buy 20 sell 13 bp | $20k: buy inf sell inf bp |
+BLUR $5k: buy 41 sell 34 bp | $10k: buy 102 sell 79 bp | $20k: buy inf sell inf bp |
+ACE $5k: buy 24 sell 26 bp | $10k: buy 31 sell 56 bp | $20k: buy 120 sell 143 bp |
+SAGA $5k: buy 22 sell 17 bp | $10k: buy 43 sell 26 bp | $20k: buy 98 sell 48 bp |
+SKR $5k: buy 20 sell 20 bp | $10k: buy 32 sell 31 bp | $20k: buy inf sell inf bp |
+GOAT $5k: buy 19 sell 20 bp | $10k: buy 41 sell 57 bp | $20k: buy inf sell inf bp |
+INIT $5k: buy 11 sell 14 bp | $10k: buy 15 sell 20 bp | $20k: buy 17 sell 25 bp |
+TNSR $5k: buy 20 sell 13 bp | $10k: buy 33 sell 22 bp | $20k: buy 52 sell 39 bp |
+MEME $5k: buy 14 sell 39 bp | $10k: buy 24 sell 41 bp | $20k: buy 40 sell 48 bp |
+SAND $5k: buy 12 sell 12 bp | $10k: buy 22 sell 18 bp | $20k: buy 39 sell 27 bp |
+BABY $5k: buy 12 sell 14 bp | $10k: buy 38 sell 28 bp | $20k: buy 68 sell inf bp |
