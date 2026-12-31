@@ -4,7 +4,7 @@ Status: plan only. Nothing here is built. Pear facts were read from docs.pear.ga
 
 ## Recommendation
 
-**Do not build this until the cost result below is acceptable.** Pear adds 0.06% of position size on every open and close, on top of Hyperliquid's own fees. The keeper's replay already loses money with direct trading, and Pear's fee makes it worse (see [Cost](#cost)).
+**Do not build this until the cost result below is acceptable.** Pear adds 0.06% of position size on every open and close, on top of Hyperliquid's own fees. The keeper's replay already loses money with direct trading, and Pear multiplied its trading costs about five to six times without making it profitable (see [Cost](#cost)).
 
 If Pear is still wanted, for its basket orders or as a step towards a Pear vault ([PEAR_VAULT.md](PEAR_VAULT.md)), route only the **orders** through Pear. Everything the keeper **reads** stays direct to Hyperliquid, so the risk engine and the accounting do not change.
 
@@ -81,7 +81,18 @@ Pear charges 0.06% of position size on open and on close, collected through Hype
 
 For one pair at $1,000 a leg, an open and a close on Pear cost $2.40 in Pear fees. The same round trip direct, all as maker, costs $0.60.
 
-<!-- REPLAY -->
+The keeper's replay (`src/risk/replay.ts`) was run with Pear's fee added to every fill, using data through December 30, 2026:
+
+| | 180 days | 90 days |
+|---|---|---|
+| Direct, as today: return | -17.5% | -6.2% |
+| Direct: trading costs | $73 | $117 |
+| Through Pear, chase limit (maker tries first): return | -10.4% | +4.8% |
+| Through Pear, chase limit: trading costs | $461 | $366 |
+| Through Pear, every fill taker: return | -17.6% | -2.0% |
+| Through Pear, every fill taker: trading costs | $335 | $798 |
+
+**Read the costs, not the returns.** Over 180 days, Pear multiplied trading costs about five to six times. The returns moved in both directions because the higher fee also raises the bar for swapping pairs. The keeper then held different pairs and traded a different path, and with these strategies that path decides the result more than any setting does (the keeper's 30 start dates alone spread over $440). No version earned money over 180 days.
 
 The fee page also says Pear always takes liquidity on Hyperliquid, while the chase page describes resting post-only orders. The replay was run both ways.
 

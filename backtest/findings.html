@@ -2,12 +2,13 @@
 <h1>The risk limits prevented the wipeouts, but did not make the strategy a reliable earner</h1>
 <sub>Hyperliquid pair trade backtest with the new risk framework. $10,000 starting balance, data through {{last_day}}.</sub>
 <p>Over the 180 days to {{last_day}}, the dashboard's best pair turned $10,000 into {{final("app_1x", 180)}} at 1x leverage. That result depends heavily on luck. Started on each of 30 consecutive days, the same rule lost the whole account {{sweep("app_1x")["gone"]}} times. With the new drawdown limits and volatility sizing it was never wiped out, and its worst drawdown was {{pct(sweep("app_1x_limits")["mdd"], 0)}}. That safety cost most of the gain: it ended at {{final("app_1x_limits", 180)}}.</p>
-<p>The keeper, the trading system that applies the full framework with its own coin selection, ended at {{kfinal(180)}} over 180 days and {{kfinal(90)}} over 90. Over the longer period it lost money from all {{sweep("keeper")["lost"]}} start dates.</p>
+<p>The keeper, the trading system that applies the full framework with its own coin selection, ended at {{kfinal(180)}} over 180 days and {{kfinal(90)}} over 90. Over the longer period it lost money from all {{sweep("keeper")["lost"]}} start dates. A simpler hedge, holding spot and shorting the same coins' perps, ended at {{usd(SP("all five", 180)["final"])}} and {{usd(SP("all five", 90)["final"])}}, and never fell more than {{pct(spot_sweep()["mdd"])}}.</p>
 <table headline></table>
 <note>Leverage is both legs added together, divided by equity. The original rule pays fees but no slippage; the keeper pays both. Drawdown uses end-of-day values for the original rule and hourly values for the keeper.</note>
 <h2>What to take from this</h2>
 <ul>
-<li><b>Do not run the keeper with real money yet.</b> It stays with liquid coins, where funding was too small to outweigh price moves. Over 180 days it collected {{usd(KS(180)["funding"])}} in funding, lost {{usd(-KS(180)["price"])}} on price and paid {{usd(KS(180)["costs"])}} in costs. The 90-day gain came mostly from price moves ({{usd(KS(90)["price"])}}), which the signal does not try to predict.</li>
+<li><b>Do not run the keeper with real money yet.</b> It stays with liquid coins, where funding was too small to outweigh price moves between the legs. Over 180 days it collected {{usd(KS(180)["funding"])}} in funding, lost {{usd(-KS(180)["price"])}} on price and paid {{usd(KS(180)["costs"])}} in costs. Over 90 days it collected {{usd(KS(90)["funding"])}}, lost {{usd(-KS(90)["price"])}} and paid {{usd(KS(90)["costs"])}}.</li>
+<li><b>Spot plus short perp was the only steady earner.</b> Holding BTC, ETH, SOL, HYPE and ZEC and shorting their perps earned {{pct(SP("all five", 180)["apr"] * 100)}} a year over 180 days and {{pct(SP("all five", 90)["apr"] * 100)}} over 90. None of {{len(SPOT["sweep"])}} start dates lost money. The keeper cannot trade spot yet.</li>
 <li><b>The profits and the wipeouts come from the same place.</b> The original rule earned its return from thinly traded coins with extreme funding, and those are the coins that spiked. Limited to coins trading over $1 million a day, it lost {{pct(-S("app_1x_liquid", 180)["ret"] * 100)}} over 180 days.</li>
 <li><b>Smaller positions did most of the protecting.</b> Volatility sizing cut the average position to about {{f"{avg_gross('app_1x_limits', 180):.1f}"}}x equity. Trading a fixed 0.2x with no limits earned more over 180 days ({{ret("app_0.2x", 180)}} against {{ret("app_1x_limits", 180)}}) and was never wiped out either. The limits did reduce the worst drawdown across start dates, from {{pct(sweep("app_0.2x")["mdd"], 0)}} to {{pct(sweep("app_1x_limits")["mdd"], 0)}}.</li>
 <li><b>Drawdown stops alone are not enough.</b> At 1x without volatility sizing, the 20% limit halted trading on August 10 and the run ended {{pct(-S("app_1x_ladder", 180)["ret"] * 100)}} down.</li>
@@ -20,7 +21,7 @@
 <p>Each row adds one part to the row above it, except the last, which is a separate system. Stops are counted over 180 days.</p>
 <table layers></table>
 <note>The $1 million row also requires 30 days of price history. Drawdown is measured at the end of each day, except for the keeper.</note>
-<p>The start date matters more than any setting. These are the final values from 30 consecutive start dates, June 24 to July 23, all ending on {{last_day}}:</p>
+<p>The start date matters more than any setting. These are the final values from 30 consecutive start dates, July 4 to August 2, all ending on {{last_day}}:</p>
 <table sweep></table>
 <h2>The risk framework</h2>
 <p>Losses are measured on the whole account, so both legs, funding and fees count together. The 8% daily limit was the requested starting point. The other settings are estimates chosen on risk grounds, not fitted to this history.</p>
@@ -28,14 +29,20 @@
 <p>The original rule was tested with the first five rows. The keeper was tested with all of them except open interest, because Hyperliquid publishes no history for it. Its volume rules were tested.</p>
 <h2>What changed since the last report</h2>
 <ul>
-<li><b>Three more days of data,</b> through {{last_day}}. The 180-day run now starts on June 24 and the 90-day run on September 22.</li>
-<li><b>The original rule earned less.</b> At 1x it returned {{ret("app_1x", 180)}} over 180 days (46.8% before) and {{ret("app_1x", 90)}} over 90 (69.9% before).</li>
-<li><b>One variant went from a gain to a wipeout.</b> Waiting in cash after an early exit had returned 39.1% over 180 days. Shifted by three days, the same rule was liquidated on August 5.</li>
-<li><b>The keeper's 90-day result was corrected.</b> An earlier test showed an 11.0% loss, using estimated intraday prices for most days. With hourly prices for every coin, the same dates show a 15.2% gain. The 180-day loss did not change.</li>
+<li><b>Ten more days of data,</b> through {{last_day}}. The 180-day run now starts on July 4 and the 90-day run on October 2.</li>
+<li><b>The keeper is the current version.</b> It now holds up to five pairs instead of one, decides every hour instead of once a day, trades coins from $2 million in daily volume, and posts maker orders first. The previous report's keeper ended at $8,217 over 180 days and $10,886 over 90.</li>
+<li><b>The original rule at 1x</b> returned {{ret("app_1x", 180)}} over 180 days (44.0% before) and {{ret("app_1x", 90)}} over 90 (45.6% before). Across 30 start dates it was wiped out {{sweep("app_1x")["gone"]}} times, against 10 before: the new start dates all include the CASHCAT spike.</li>
+<li><b>New:</b> the spot plus short perp test, and the keeper with orders sent through Pear Protocol, which charges 0.06% on every open and close (Appendix B).</li>
 </ul>
 <h2>Leverage under the original rule</h2>
 <p>Dollars, marked at the end of each UTC day, after fees and with no risk limits. The 2x and 3x runs were liquidated in the CASHCAT spike, on August 4 and July 29. The 90-day run starts after that spike, so its higher returns show what happens without one.</p>
 <img app_equity>
+<h2>Spot plus short perp</h2>
+<p>A separate test: 70% of equity buys spot on Hyperliquid, split equally across the coins, and the rest is margin for a short of the same coins' perps. Funding on the shorts is the income. Each coin is rebalanced when either side drifts 10% from its target. Costs are taker fees (0.07% spot, 0.045% perp) plus 0.02% slippage per fill.</p>
+<table spot></table>
+<note>Except for HYPE, the spot coins are bridged versions (UBTC and so on), whose bridge risk is not modeled. A 30-day start-date sweep ended between {{usd(spot_sweep()["low"])}} and {{usd(spot_sweep()["high"])}}.</note>
+<p>Account value by day, next to the keeper:</p>
+<img spot>
 <h2>Daily funding yield, annualized</h2>
 <p>Funding collected each day as a share of equity, times 365, at 1x leverage under the original rule. It excludes price gains and losses. Pairs showed an average {{pct(signal_apy("app_1x", 180), 0)}} APY when chosen, but paid {{pct(median(held_apy("app_1x", 180)), 0)}} on the median day they were held.</p>
 <img app_apy>
@@ -44,22 +51,22 @@
 <ul>
 <li><b>Original rule.</b> All equity goes into the dashboard's top-ranked pair, split equally between the legs, using only data available at 00:00 UTC. A pair must show more than 9% APY on both its 30-day average and its last 24 hours. It is closed after 5 days, or after a day that pays less than 9%.</li>
 <li><b>Original rule with limits.</b> The same picks and holding rules, with smaller positions for volatile pairs and the three drawdown limits. Limits are checked hourly, and positions close one hour after a breach.</li>
-<li><b>Keeper.</b> The live system's own decision code, replayed. It ranks pairs once a day and only trades coins with $5 million in daily volume, at least 21 days of prices, and legs that move together. It rotates only when the extra funding should cover the switching cost.</li>
+<li><b>Keeper.</b> The live system's own decision code, replayed. It ranks pairs every hour, holds up to five at a time, and only trades coins with $2 million in daily volume, at least 21 days of prices, and legs that move together. It swaps a pair only when the extra funding over a week should cover 1.5 times the switching cost.</li>
 <li><b>Liquidation</b> is checked every hour at the worst traded prices and is assumed to take the whole account. Hyperliquid's mark price can be less extreme.</li>
-<li><b>Costs.</b> The original rule pays the 0.045% taker fee. Order books on December 18 suggested about 0.30% slippage per fill at $10,000 a leg in these coins. With that added, the 1x run ends at {{final("app_1x_slip30bp", 180)}} over 180 days, and {{final("app_1x_limitsslip", 180)}} with limits. The keeper pays the fee plus 0.05%, and a further 0.10% on risk exits.</li>
+<li><b>Costs.</b> The original rule pays the 0.045% taker fee. Order books on December 18 suggested about 0.30% slippage per fill at $10,000 a leg in these coins. With that added, the 1x run ends at {{final("app_1x_slip30bp", 180)}} over 180 days, and {{final("app_1x_limitsslip", 180)}} with limits. The keeper posts maker orders first, for the 0.015% maker fee. When it crosses the spread it pays the 0.045% taker fee plus 0.05%, and a further 0.10% on risk exits.</li>
 </ul>
 <h2>Where this differs from the dashboard</h2>
 <ul>
 <li><b>Funding frequency.</b> Hyperliquid pays funding hourly. The dashboard assumes three payments a day, so the APYs it shows are 8 times too low.</li>
 <li><b>Missing days.</b> The dashboard asks for 30 days of funding but receives the oldest 500 hours, about 21 days. These tests use all 30.</li>
 <li><b>New coins.</b> The dashboard matches daily returns by position, not date, which distorts correlations for recent listings.</li>
-<li><b>Correlation.</b> The dashboard rewards pairs that move in opposite directions. With one leg long and the other short, that makes both legs win or lose together. The "hedged" rule and the keeper reward pairs that move together. Under the original holding rules, hedged did better over 180 days at 1x ({{final("hedged_1x", 180)}} against {{final("app_1x", 180)}}) and worse over 90 ({{final("hedged_1x", 90)}} against {{final("app_1x", 90)}}).</li>
+<li><b>Correlation.</b> The dashboard rewards pairs that move in opposite directions. With one leg long and the other short, that makes both legs win or lose together. The "hedged" rule and the keeper reward pairs that move together. Under the original holding rules at 1x, hedged ended at {{final("hedged_1x", 180)}} over 180 days, against {{final("app_1x", 180)}}, and {{final("hedged_1x", 90)}} over 90, against {{final("app_1x", 90)}}. It held the same CASHCAT short through the spike, so the difference is mostly which pairs it happened to pick.</li>
 </ul>
 <h2>Limits of this test</h2>
 <ul>
 <li>It covers one period dominated by a few coins. Treat it as evidence about risk, not a forecast.</li>
 <li>The 30 start dates overlap, so they are not 30 independent tests.</li>
-<li>A stop is a trigger, not a guarantee. In the keeper's 90-day run, a 5% intraday stop on October 22 closed at a loss of 8.9% because prices moved fast. These tests close an hour after a breach; the live keeper checks every minute, but a thin coin in a spike could still be worse.</li>
+<li>A stop is a trigger, not a guarantee. These tests close an hour after a breach. The live keeper checks every minute, but prices can still jump past a limit, especially in a thin coin.</li>
 <li>Open interest rules could not be tested.</li>
 <li>The keeper has not yet placed a real order.</li>
 </ul>

@@ -4,7 +4,7 @@ Status: plan only. Pear facts were read from docs.pear.garden on 2026-12-31 and 
 
 ## Before anything else
 
-- **The strategy has not earned money in testing.** The keeper lost 17.5% over the 180 days to December 20 in its replay. A vault takes other people's money: do not open it to depositors on this record. Run it privately first, and show depositors the replay and the live results.
+- **The strategy has not earned money in testing.** The keeper lost 17.5% over the 180 days to December 30 in its replay. A vault takes other people's money: do not open it to depositors on this record. Run it privately first, and show depositors the replay and the live results.
 - **Pear must approve the creator.** `POST /vaults` requires "an approved creator", and the docs describe no application process. Ask Pear. [Vault API](https://docs.pear.garden/api-integration/vaults)
 - **Not offered in the US, UK, Canada or the EEA.** Confirm the owner and the intended depositors are eligible before spending time on this. [Vaults](https://docs.pear.garden/vaults)
 

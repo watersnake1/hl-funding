@@ -1,4 +1,4 @@
-"""Write the report as Word (report.docx) and Markdown (report.md), with its charts.
+"""Write the report as Word (report.docx), Markdown (report.md) and PDF (report.pdf), with its charts.
 Prose is in findings.html; its {{expressions}} are filled in from results/, so the numbers follow the data."""
 import csv, datetime as dt, html, json, re, subprocess
 import matplotlib
@@ -6,6 +6,7 @@ matplotlib.use("Agg")
 import matplotlib.dates as md
 import matplotlib.pyplot as plt
 from facts import *
+from printpdf import blocks_html, print_pdf
 
 FIG = HERE / "report_images"
 FIG.mkdir(exist_ok=True)
@@ -44,8 +45,15 @@ def funding(ax, w, rule):
     ax.yaxis.set_major_formatter(lambda v, _: f"{v:,.0f}%")
 
 
+def spot_equity(ax, w):
+    equity(ax, w, (("keeper", "Keeper", "#1f2933"),))
+    d = spot_daily(w)
+    ax.plot([x[0] for x in d], [x[1] for x in d], color="#00b894", lw=1.6, label="Spot plus short perp")
+
+
 def charts():
     figure("compare", lambda ax, w: equity(ax, w, SETS))
+    figure("spot", spot_equity)
     for r in RULES:
         figure(f"{r}_equity", lambda ax, w: equity(ax, w, [(f"{r}_{l}x", f"{l}x", COL[l]) for l in LEVS]))
         figure(f"{r}_apy", lambda ax, w: funding(ax, w, r), series_key=False)
@@ -102,20 +110,23 @@ def framework():
     r = KCFG["risk"]
     m = lambda x: f"${x / 1e6:g}M"
     return table(["Rule", "Setting", "What happens"], [
-        ["Fall from the day's high", pct(r["intradayDrawdown"] * 100, 0), "Close, and move to the best pair without those coins. Go to cash if a pair was already opened that day"],
-        ["Fall from the day's open", pct(r["dailyDrawdown"] * 100, 0), "Close, and stay in cash until the next daily cycle"],
+        ["Fall from the day's high", pct(r["intradayDrawdown"] * 100, 0), "Close the pair that lost most since that high"],
+        ["Fall from the day's open", pct(r["dailyDrawdown"] * 100, 0), "Close everything, and stay in cash until the next UTC day"],
         ["Fall from the all-time high", pct(r["totalDrawdown"] * 100, 0), "Close, and stay out until a person resumes"],
         ["Total drawdown so far", pct(r["deriskDrawdown"] * 100, 0), "New positions are half size"],
         ["Position size", f"{r['maxGrossLeverage']:g}x equity", f"Both legs together. Smaller for volatile pairs, so a {r['volStressSigmas']:g}-sigma day costs at most {pct(r['dailyDrawdown'] * 100, 0)}"],
-        ["Open interest and 24h volume", f"{m(r['minOiUsd'])} each", "Coins below either are not traded"],
+        ["Open interest; 24h volume", f"{m(r['minOiUsd'])}; {m(r['minDayVolumeUsd'])}", "Coins below either are not traded"],
         ["Share of the market per leg", f"{pct(r['maxShareOfOi'] * 100, 0)} / {pct(r['maxShareOfVolume'] * 100)}", "Limits size by open interest and by volume"],
-        ["Fall in open interest since entry", pct(r["oiCollapse"] * 100, 0), "Close, and move to another pair"],
+        ["Fall in open interest since entry", pct(r["oiCollapse"] * 100, 0), "Close that pair"],
+        ["Maintenance margin", f"{pct(r['maxMarginRatio'] * 100, 0)} of equity", "Close everything"],
     ], left=3, wrap=[0, 0, 1], keep=True, size=9.5)
 
 
 def sensitivity(w):
     rows = []
-    for name, v in [("Default limits", ""), ("Restarted 7 days after a halt", "resumed 7 days after a halt"), *[(f"Intraday limit {x}%", f"intraday {x}%") for x in (3, 4, 6)],
+    for name, v in [("Default settings", ""), ("Decides once a day, not hourly", "decide once a day"), ("One pair, not five", "1 pair"),
+                    ("Orders through Pear, chase limit", "via Pear, chase limit"), ("Orders through Pear, all taker", "via Pear, all taker"),
+                    ("Restarted 7 days after a halt", "resumed 7 days after a halt"), *[(f"Intraday limit {x}%", f"intraday {x}%") for x in (3, 4, 6)],
                     *[(f"Daily limit {x}%", f"daily {x}%") for x in (6, 10)], *[(f"Total limit {x}%", f"total {x}%") for x in (15, 25)],
                     *[(f"Leverage {x}x", f"leverage {x}x") for x in (0.5, 2)], *[(f"Volume from ${x}M a day", f"volume floor ${x}M") for x in (1, 20)],
                     ("No intraday or total limit", "no intraday or total limit")]:
@@ -155,9 +166,19 @@ IMAGES = {"compare": "Account value by day for the original rule, the same rule 
           "app_equity": "Account value by day under the original rule at four leverages, 180 and 90 days",
           "app_apy": "Daily annualized funding yield under the original rule at 1x, 180 and 90 days",
           "hedged_equity": "Account value by day under the hedged rule at four leverages, 180 and 90 days",
-          "hedged_apy": "Daily annualized funding yield under the hedged rule at 1x, 180 and 90 days"}
+          "hedged_apy": "Daily annualized funding yield under the hedged rule at 1x, 180 and 90 days",
+          "spot": "Account value by day holding spot and shorting the same coins' perps, next to the keeper, 180 and 90 days"}
 image = lambda k: dict(t="img", path=f"report_images/{k}.png", alt=IMAGES[k])
-TABLES = {"headline": headline, "layers": layers, "framework": framework, "sweep": sweeps}
+def spot_table():
+    rows = []
+    for name, label in (("all five", "BTC, ETH, SOL, HYPE and ZEC"), *((f"{c} only", f"{c} only") for c in ("BTC", "ETH", "SOL", "HYPE", "ZEC")),
+                        ("maker fills", "All five, maker fills"), ("only while paying over 5%", "All five, held only while paying over 5%")):
+        a, b = SP(name, 180), SP(name, 90)
+        rows.append([label, usd(a["final"]), pct(a["apr"] * 100), pct(-a["mdd"] * 100), usd(b["final"]), pct(b["apr"] * 100), pct(-b["mdd"] * 100)])
+    return table(["Spot plus short perp", "180 days", "Per year", "Max drawdown", "90 days", "Per year", "Max drawdown"], rows, keep=True, size=9.5)
+
+
+TABLES = {"headline": headline, "layers": layers, "framework": framework, "sweep": sweeps, "spot": spot_table}
 KIND = {"h1": "title", "h2": "h1", "p": "p", "sub": "sub", "note": "note"}
 
 
@@ -228,5 +249,11 @@ if __name__ == "__main__":
     charts()
     blocks = prose() + appendix()
     (HERE / "report.md").write_text(markdown(blocks))
+    page = HERE / "print.html"
+    page.write_text(blocks_html(blocks, "Hyperliquid pair trade backtest"))
+    try:
+        print_pdf(page, HERE / "report.pdf")
+    finally:
+        page.unlink()
     subprocess.run(["node", str(HERE / "build_docx.cjs"), str(HERE / "report.docx")], check=True, text=True,
                    input=json.dumps(dict(blocks=blocks, title=blocks[0]["text"], footer="Hyperliquid pair trade backtest")))

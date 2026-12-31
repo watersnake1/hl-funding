@@ -14,9 +14,16 @@ To bring it up to date later: set `end` in `data/window.json` to today's date (U
     python3 fetch_data.py update                           # about 10 min: only the missing days
     python3 fetch_data.py hourly $(python3 run.py --need-hourly; cd ../keeper && npx tsx src/risk/replay.ts --need-hourly)
 
-and run `run.py` and `document.py` again. Numbers in the report's text are filled in from the results. Dates and coin names in `findings.html` are written by hand: check them.
+and run the simulations and `document.py` again:
 
-Needs Python 3.11+, numpy and matplotlib, Node 22, and `npm install` here, in `../keeper` and in the repo root.
+    python3 run.py
+    (cd ../keeper && npx tsx src/risk/replay.ts --json ../backtest/results/keeper.json)
+    python3 fetch_data.py spot && python3 spot.py
+    python3 document.py                                    # report.md, report.docx, report.pdf
+
+Numbers in the report's text are filled in from the results. Dates and coin names in `findings.html` are written by hand: check them.
+
+Needs Python 3.11+, numpy and matplotlib, Node 22, and `npm install` here, in `../keeper` and in the repo root. The PDFs are printed with headless Chromium (`npx playwright install chromium-headless-shell`, or set `CHROME`). If it lacks system libraries or fonts, see the top of `printpdf.py`.
 
 ## Spot and short perp
 
@@ -24,12 +31,11 @@ Needs Python 3.11+, numpy and matplotlib, Node 22, and `npm install` here, in `.
 
 A separate test, in `spot.py`: buy a coin's spot on Hyperliquid and short the same coin's perp, for BTC, ETH, SOL, HYPE and ZEC. 70% of equity is invested and the rest is margin for the shorts. Taker fees (0.07% spot, 0.045% perp) plus 0.02% slippage a fill. Results go to `results/spot.json`. Except for HYPE, the spot coins are bridged versions (UBTC and so on), whose bridge risk is not modeled.
 
-The keeper's replay in `report.docx` is the earlier one-pair version. The current five-pair version's results are in `../keeper/README.md`.
-
 ## Output
 
-- `report.docx`, `report.md`: the report (`report.md` uses the charts in `report_images/`)
-- `report.html`, `report.pdf`: the earlier edition, with data to 2026-12-17 and no risk limits. Not updated
+- `report.md`, `report.pdf`, `report.docx`: the report, with data to the day before `end` (`report.md` uses the charts in `report_images/`)
+- `report1.html`, `report1.pdf`: X threads summarizing the report, with the charts embedded (`python3 threads.py`)
+- `report.html`: the first edition, with data to 2026-12-17 and no risk limits. Not updated
 - `results/keeper.json`: the keeper's replay, with daily values, trades and 30 start dates
 - `results/summary.csv`: one row per scenario
 - `results/daily/*.csv`: daily equity and annualized funding yield

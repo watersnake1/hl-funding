@@ -6,6 +6,20 @@ from engine import END, HERE
 R = json.loads((HERE / "results" / "results.json").read_text())
 SHIFTS, SWEEP = R.pop("_shifts"), R.pop("_sweep")
 K = json.loads((HERE / "results" / "keeper.json").read_text())["runs"]
+SPOT = json.loads((HERE / "results" / "spot.json").read_text())
+SP = lambda name, w: SPOT["runs"][f"{name}|{w}"]
+
+
+def spot_daily(w, name="all five"):
+    """(date, equity) at the end of each day of a spot run."""
+    first = dt.datetime.fromtimestamp(END / 1000, dt.UTC).replace(tzinfo=None) - dt.timedelta(days=w)
+    return [(first + dt.timedelta(days=i + 1), x) for i, x in enumerate(SP(name, w)["daily"])]
+
+
+def spot_sweep():
+    f = sorted(x["final"] for x in SPOT["sweep"])
+    return dict(low=f[0], high=f[-1], lost=sum(x < 10000 for x in f), mdd=max(x["mdd"] for x in SPOT["sweep"]) * 100,
+                gone=sum(bool(x["liquidated"]) for x in SPOT["sweep"]))
 KCFG = json.loads((HERE / "results" / "keeper.json").read_text())
 LEVS, RULES = ("0.5", "1", "2", "3"), {"app": "Original rule", "hedged": "Hedged rule"}
 LAST = dt.datetime.fromtimestamp(END / 1000, dt.UTC) - dt.timedelta(days=1)

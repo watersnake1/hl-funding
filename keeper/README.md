@@ -2,7 +2,7 @@
 
 Trades up to five Hyperliquid funding pairs (each one long, one short) from a local wallet, with risk limits and an on-disk audit log. Works on testnet and mainnet. It is separate from the web dashboard, which it does not change.
 
-**Read this first:** replayed over the 180 days to December 20, 2026 with the default settings, the strategy lost 17.5%, and it lost money from each of 30 consecutive start dates. Over 90 days it lost 7.8%. Funding covers the trading costs, but price moves between the legs outweigh it. The limits cap losses; they do not make the strategy profitable. See [Replay](#replay).
+**Read this first:** replayed over the 180 days to December 30, 2026 with the default settings, the strategy lost 17.5%, and it lost money from each of 30 consecutive start dates. Over 90 days it lost 6.2%. Funding covers the trading costs, but price moves between the legs outweigh it. The limits cap losses; they do not make the strategy profitable. See [Replay](#replay).
 
 ## Set up
 
@@ -114,14 +114,15 @@ Each journal line contains the hash of the line before, so `verify` detects edit
 
 | | 180 days | 90 days |
 |---|---|---|
-| Return | -17.5% | -7.8% |
-| Largest drawdown | 20.4% | 14.4% |
-| Funding / price / costs | +$372 / -$2,033 / -$86 | +$806 / -$1,454 / -$127 |
-| Fills as maker (inferred from hourly prices) | 94% | 92% |
-| Without intraday and total limits | -27.6%, drawdown 30% | -9.4%, drawdown 16% |
-| One pair instead of five | -11.4% | +2.9% |
+| Return | -17.5% | -6.2% |
+| Largest drawdown | 20.4% | 17.7% |
+| Funding / price / costs | +$357 / -$2,031 / -$73 | +$825 / -$1,333 / -$117 |
+| Fills as maker (inferred from hourly prices) | 94% | 93% |
+| Without intraday and total limits | -31.7%, drawdown 35% | -10.8%, drawdown 22% |
+| One pair instead of five | -7.0% | -9.6% |
+| Orders through Pear Protocol (0.06% more per fill), chase limit / all taker | -10.4% / -17.6% | +4.8% / -2.0% |
 
-- The 180-day run hit the 20% limit on 2026-10-02 and stayed out from then on. The 30 start dates ended between $7,970 and $8,609.
+- The 180-day run hit the 20% limit on 2026-10-12 and stayed out from then on. The 30 start dates ended between $7,970 and $8,412.
 - Results move by several points with the start date and with any setting, so differences between settings are mostly noise. The defaults were chosen for lower costs and risk, not fitted to this history.
 - Stops can slip: prices can jump past a limit between checks.
 - Open interest rules could not be replayed: Hyperliquid has no history for it.
