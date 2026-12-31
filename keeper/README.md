@@ -126,6 +126,14 @@ Each journal line contains the hash of the line before, so `verify` detects edit
 - Stops can slip: prices can jump past a limit between checks.
 - Open interest rules could not be replayed: Hyperliquid has no history for it.
 
+## Plans
+
+Not built yet:
+
+- [docs/PEAR_INTEGRATION.md](docs/PEAR_INTEGRATION.md): sending orders through Pear Protocol, and what it costs
+- [docs/PEAR_VAULT.md](docs/PEAR_VAULT.md): running the strategy in a Pear vault
+- [docs/GROKBOT_PLAN.md](docs/GROKBOT_PLAN.md): how Grokbot operates both
+
 ## Code
 
 | Path | Role |
